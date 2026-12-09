@@ -18,8 +18,10 @@ Every new account is pre-provisioned with 5 default storage slots (`Cloudflare R
 Uploads automatically overflow across linked accounts in user-defined priority order, split cleanly across accounts when needed with SHA-256 verification, and optionally maintain cross-provider replicas.
 
 ## 3. Environment & Deployment Steps
-1. Copy `.env.example` to `.env` and populate `GEMINI_API_KEY`, `ENCRYPTION_KEY` (32-byte hex or base64), and optionally `PAYSTACK_SECRET_KEY`, `STARTER_STORAGE_ENABLED` + `STARTER_S3_*`, `SKYVAULT_S3_*`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`.
-2. Run Supabase migrations (`supabase db push`) when deploying with PostgreSQL.
+1. Copy `.env.example` to `.env` and populate `GEMINI_API_KEY`, `ENCRYPTION_KEY` (32-byte hex or base64), and optionally `PAYSTACK_SECRET_KEY`, `STARTER_STORAGE_ENABLED` + `STARTER_S3_*`, `SKYVAULT_S3_*`, and the `SUPABASE_*` settings.
+   - `SUPABASE_SECRET_KEY` is privileged and must remain server-side; never expose it through a `VITE_` variable or commit it.
+   - Supabase API settings alone do not enable persistence; the server persistence adapter must be configured before production deployment.
+2. Apply the app-managed schema in `supabase/app-managed-schema.sql` using the Supabase SQL Editor. Do not apply the existing `supabase/migrations` as a substitute: those migrations reference Supabase Auth users, while the current app manages its own accounts.
 3. Build & run web app:
    - `npm install`
    - `npm run build`
