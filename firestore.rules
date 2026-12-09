@@ -1,0 +1,294 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'galahfunfe@gmail.com'
+      );
+    }
+
+    function isValidTheme(theme) {
+      return theme is string && theme.size() <= 16 && theme in ['light', 'dark', 'system'];
+    }
+
+    function isValidProvider(provider) {
+      return provider is string &&
+        provider.size() <= 32 &&
+        provider in ['google_drive', 'dropbox', 'onedrive', 'box', 'starter', 'skyvault_paid', 'sky_vault'];
+    }
+
+    function isValidDrawer(drawer) {
+      return drawer is string &&
+        drawer.size() <= 24 &&
+        drawer in ['photos', 'videos', 'music', 'documents', 'other'];
+    }
+
+    function isValidAccountStatus(status) {
+      return status is string &&
+        status.size() <= 24 &&
+        status in ['active', 'full', 'disabled', 'rate_limited', 'offline'];
+    }
+
+    function isValidUserWorkspace(data, expectedOwnerId) {
+      return data.keys().hasAll([
+          'ownerId', 'displayName', 'planId', 'themePreference', 'role', 'vaultUsedBytes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'displayName', 'planId', 'themePreference', 'role', 'vaultUsedBytes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == expectedOwnerId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        isValidId(data.planId) && data.planId.size() <= 64 &&
+        isValidTheme(data.themePreference) &&
+        data.role is string && data.role.size() <= 16 && data.role == 'user' &&
+        data.vaultUsedBytes is number && data.vaultUsedBytes >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, expectedOwnerId) {
+      return data.keys().hasAll(['ownerId', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == expectedOwnerId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSimulatedAccount(data) {
+      return data.keys().hasAll([
+          'ownerId', 'provider', 'label', 'accountAlias', 'quotaBytes', 'usedBytes', 'status', 'priority', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'provider', 'label', 'accountAlias', 'quotaBytes', 'usedBytes', 'status', 'priority', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidProvider(data.provider) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 120 &&
+        data.accountAlias is string && data.accountAlias.size() >= 1 && data.accountAlias.size() <= 180 &&
+        data.quotaBytes is number && data.quotaBytes >= 0 &&
+        data.usedBytes is number && data.usedBytes >= 0 &&
+        isValidAccountStatus(data.status) &&
+        data.priority is number && data.priority >= 1 && data.priority <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSimulatedFile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'accountId', 'provider', 'name', 'drawerSlug', 'remotePath', 'mimeType', 'sizeBytes', 'checksumSha256', 'isTrashed', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'accountId', 'provider', 'name', 'drawerSlug', 'remotePath', 'mimeType', 'sizeBytes', 'checksumSha256', 'storageObjectPath', 'isTrashed', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.accountId) &&
+        isValidProvider(data.provider) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 255 &&
+        isValidDrawer(data.drawerSlug) &&
+        data.remotePath is string && data.remotePath.size() >= 1 && data.remotePath.size() <= 512 &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128 &&
+        data.sizeBytes is number && data.sizeBytes >= 0 &&
+        data.checksumSha256 is string && data.checksumSha256.size() >= 8 && data.checksumSha256.size() <= 128 &&
+        (!('storageObjectPath' in data) || (data.storageObjectPath is string && data.storageObjectPath.size() >= 1 && data.storageObjectPath.size() <= 512)) &&
+        data.isTrashed is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProviderPolicy(data) {
+      return data.keys().hasAll(['providerId', 'displayName', 'enabled', 'defaultQuotaBytes', 'simulatedState', 'updatedAt']) &&
+        data.keys().hasOnly(['providerId', 'displayName', 'enabled', 'defaultQuotaBytes', 'simulatedState', 'updatedAt']) &&
+        data.providerId is string && data.providerId.size() <= 32 && data.providerId in ['google_drive', 'dropbox', 'onedrive', 'box'] &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.enabled is bool &&
+        data.defaultQuotaBytes is number && data.defaultQuotaBytes >= 0 &&
+        data.simulatedState is string && data.simulatedState.size() <= 24 && data.simulatedState in ['active', 'rate_limited', 'offline', 'full'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['ownerId', 'actor', 'action', 'resourceType', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'actor', 'action', 'resourceType', 'resourceId', 'createdAt']) &&
+        isValidId(data.ownerId) &&
+        data.actor is string && data.actor.size() <= 16 && data.actor in ['user', 'admin', 'svi', 'system'] &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 120 &&
+        data.resourceType is string && data.resourceType.size() >= 1 && data.resourceType.size() <= 64 &&
+        (!('resourceId' in data) || (data.resourceId is string && data.resourceId.size() >= 1 && data.resourceId.size() <= 128)) &&
+        data.createdAt is timestamp;
+    }
+
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserWorkspace(incoming(), request.auth.uid) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidUserWorkspace(incoming(), existing().ownerId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'themePreference', 'vaultUsedBytes', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isAdmin() || (isOwner(userId) && existing().ownerId == request.auth.uid);
+        allow create: if isValidId(userId) &&
+          isValidId(docId) &&
+          isOwner(userId) &&
+          isValidUserPrivateInfo(incoming(), request.auth.uid) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) &&
+          isValidId(docId) &&
+          isValidUserPrivateInfo(incoming(), existing().ownerId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    match /simulatedAccounts/{accountId} {
+      allow get: if isValidId(accountId) && (isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(accountId) &&
+        isVerifiedUser() &&
+        isValidSimulatedAccount(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(accountId) &&
+        isVerifiedUser() &&
+        isValidSimulatedAccount(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().provider == existing().provider &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'label', 'accountAlias', 'quotaBytes', 'usedBytes', 'status', 'priority', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(accountId) && (isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+    }
+
+    match /simulatedFiles/{fileId} {
+      allow get: if isValidId(fileId) && (isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(fileId) &&
+        isVerifiedUser() &&
+        isValidSimulatedFile(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/simulatedAccounts/$(incoming().accountId)) &&
+        get(/databases/$(database)/documents/simulatedAccounts/$(incoming().accountId)).data.ownerId == request.auth.uid;
+      allow update: if isValidId(fileId) &&
+        isVerifiedUser() &&
+        isValidSimulatedFile(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/simulatedAccounts/$(incoming().accountId)) &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            get(/databases/$(database)/documents/simulatedAccounts/$(incoming().accountId)).data.ownerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'accountId', 'provider', 'name', 'drawerSlug', 'remotePath', 'isTrashed', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(fileId) && (isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+    }
+
+    match /providerPolicies/{providerId} {
+      allow get: if isValidId(providerId) && isVerifiedUser();
+      allow list: if isVerifiedUser();
+      allow create, update: if isValidId(providerId) &&
+        isAdmin() &&
+        isValidProviderPolicy(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(providerId) && isAdmin();
+    }
+
+    match /activityLogs/{logId} {
+      allow get: if isValidId(logId) && (isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && existing().ownerId == request.auth.uid);
+      allow create: if isValidId(logId) &&
+        isVerifiedUser() &&
+        isValidActivityLog(incoming()) &&
+        incoming().createdAt == request.time &&
+        (
+          isAdmin() ||
+          (incoming().ownerId == request.auth.uid && incoming().actor in ['user', 'svi'])
+        );
+      allow update, delete: if false;
+    }
+  }
+}

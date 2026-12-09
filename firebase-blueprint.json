@@ -1,0 +1,328 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Non-PII workspace profile and subscription preferences for a Sky Vault user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "themePreference": {
+          "type": "string",
+          "enum": ["light", "dark", "system"],
+          "maxLength": 16
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user"],
+          "maxLength": 16
+        },
+        "vaultUsedBytes": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "planId",
+        "themePreference",
+        "role",
+        "vaultUsedBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII record containing verified email and account metadata.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "createdAt", "updatedAt"]
+    },
+    "SimulatedAccount": {
+      "title": "SimulatedAccount",
+      "description": "Simulated cloud storage provider account linked by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["google_drive", "dropbox", "onedrive", "box", "starter", "skyvault_paid"],
+          "maxLength": 32
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "accountAlias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "quotaBytes": {
+          "type": "number"
+        },
+        "usedBytes": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "full", "disabled", "rate_limited", "offline"],
+          "maxLength": 24
+        },
+        "priority": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "provider",
+        "label",
+        "accountAlias",
+        "quotaBytes",
+        "usedBytes",
+        "status",
+        "priority",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SimulatedFile": {
+      "title": "SimulatedFile",
+      "description": "File stored inside a simulated cloud provider or My Sky Vault Storage.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["google_drive", "dropbox", "onedrive", "box", "starter", "skyvault_paid", "sky_vault"],
+          "maxLength": 32
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "drawerSlug": {
+          "type": "string",
+          "enum": ["photos", "videos", "music", "documents", "other"],
+          "maxLength": 24
+        },
+        "remotePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "checksumSha256": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "storageObjectPath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "isTrashed": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "accountId",
+        "provider",
+        "name",
+        "drawerSlug",
+        "remotePath",
+        "mimeType",
+        "sizeBytes",
+        "checksumSha256",
+        "isTrashed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProviderPolicy": {
+      "title": "ProviderPolicy",
+      "description": "Administrator-controlled policy for simulated storage providers.",
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "enum": ["google_drive", "dropbox", "onedrive", "box"],
+          "maxLength": 32
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "defaultQuotaBytes": {
+          "type": "number"
+        },
+        "simulatedState": {
+          "type": "string",
+          "enum": ["active", "rate_limited", "offline", "full"],
+          "maxLength": 24
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["providerId", "displayName", "enabled", "defaultQuotaBytes", "simulatedState", "updatedAt"]
+    },
+    "ActivityLogEntry": {
+      "title": "ActivityLogEntry",
+      "description": "Immutable activity audit event scoped to its owner or administrator.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actor": {
+          "type": "string",
+          "enum": ["user", "admin", "svi", "system"],
+          "maxLength": 16
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "resourceType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "resourceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "actor", "action", "resourceType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Owner-scoped workspace state without PII."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII subcollection restricted to document owner and admins."
+    },
+    "/simulatedAccounts/{accountId}": {
+      "schema": { "$ref": "#/entities/SimulatedAccount" },
+      "description": "Simulated cloud storage accounts (Google Drive, Dropbox, OneDrive, Box)."
+    },
+    "/simulatedFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/SimulatedFile" },
+      "description": "Simulated cloud files linked to an existing simulated account owned by the user."
+    },
+    "/providerPolicies/{providerId}": {
+      "schema": { "$ref": "#/entities/ProviderPolicy" },
+      "description": "Admin-managed simulation policies for supported storage providers."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLogEntry" },
+      "description": "Immutable activity logs for user and admin visibility."
+    }
+  }
+}
