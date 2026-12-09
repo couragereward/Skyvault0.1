@@ -561,15 +561,6 @@ export function LoginPage({
             </div>
           )}
 
-          {publicDemoMode && authTab === 'signin' && (
-            <div
-              role="note"
-              className="rounded-lg border border-[var(--sv-border)] bg-[var(--sv-input-bg)] px-3 py-2 text-xs text-[var(--sv-text-secondary)]"
-            >
-              Public demo access is read-only. Sign in with the prefilled sandbox account; no changes or uploads are saved.
-            </div>
-          )}
-
           {!publicDemoMode && authTab !== 'admin' && userRecoveryStep === 'none' && (
             <div className="space-y-3">
               <button

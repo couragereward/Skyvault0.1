@@ -1,0 +1,106 @@
+-- Sky Vault Supabase Database Setup Guide
+-- =========================================
+-- 
+-- This file contains the setup instructions and SQL commands for deploying
+-- Sky Vault with persistent storage using Supabase.
+--
+-- Prerequisites:
+-- 1. Create a new Supabase project at https://supabase.com
+-- 2. Get your Project URL and anon/public key from Project Settings
+-- 3. Get your service_role key (server-side only) from Project Settings
+--
+-- Important Security Note:
+-- - Use your Project URL and service_role key for server-side operations only
+-- - NEVER expose the service_role key in client-side code or environment variables
+-- - The anon/public key should be used for client-side operations
+--
+-- Setup Steps:
+-- =============
+--
+-- 1. Go to your Supabase project SQL Editor (https://supabase.com/dashboard/project/_/sql)
+--
+-- 2. Copy and run the commands from app-managed-schema.sql
+--
+-- 3. Create a storage bucket for app data:
+--    The app-managed-schema.sql automatically creates the 'skyvault-app-data' bucket
+--
+-- 4. Configure your environment variables in .env or Vercel:
+--
+--    # Required for Supabase persistence (NOT for demo mode)
+--    SUPABASE_URL=https://your-project.supabase.co
+--    SUPABASE_SECRET_KEY=your-service-role-key
+--    
+--    # Optional but recommended
+--    ENCRYPTION_KEY=your-32-byte-hex-or-base64-key
+--    
+--    # Deployment mode
+--    PUBLIC_DEMO_MODE=false  # Set to false for production with Supabase
+--    
+--    # Vercel-specific (set in Vercel dashboard)
+--    APP_URL=https://your-app.vercel.app
+--    NODE_ENV=production
+--
+-- Environment Variable Configuration:
+-- ====================================
+--
+-- For Vercel Deployment:
+-- 1. Go to your project settings at https://vercel.com/dashboard
+-- 2. Navigate to "Environment Variables"
+-- 3. Add the following variables:
+--
+--    Variable Name                | Value                                    | Environment
+--    -----------------------------|------------------------------------------|------------
+--    SUPABASE_URL                 | https://your-project.supabase.co         | Production, Preview, Development
+--    SUPABASE_SECRET_KEY          | your-service-role-key                    | Production, Preview, Development
+--    ENCRYPTION_KEY               | your-32-byte-hex-or-base64-key           | Production, Preview, Development
+--    PUBLIC_DEMO_MODE             | false                                    | Production, Preview, Development
+--    APP_URL                      | https://your-app.vercel.app              | Production, Preview, Development
+--    NODE_ENV                     | production                               | Production, Preview, Development
+--
+-- 4. Save all variables (redeploy may be required)
+--
+-- Local Development:
+-- ==================
+--
+-- 1. Copy .env.example to .env:
+--    cp .env.example .env
+--
+-- 2. Edit .env with your configuration:
+--    SUPABASE_URL=https://your-project.supabase.co
+--    SUPABASE_SECRET_KEY=your-service-role-key
+--    ENCRYPTION_KEY=your-32-byte-hex-or-base64-key
+--    PUBLIC_DEMO_MODE=false
+--    APP_URL=http://localhost:3000
+--
+-- 3. Run the development server:
+--    npm install
+--    npm run dev
+--
+-- Testing Your Setup:
+-- ===================
+--
+-- 1. Verify Supabase connection by checking the server logs on startup
+-- 2. Try registering a new account
+-- 3. Verify data persists after restart
+--
+-- Troubleshooting:
+-- ================
+--
+-- Issue: "SUPABASE_URL and SUPABASE_SECRET_KEY are required in production"
+-- Solution: Set both environment variables and restart your application
+--
+-- Issue: "Failed to persist Supabase state"
+-- Solution: Check that the skyvault_app_state table exists and service_role has permissions
+--
+-- Issue: "Connection refused" or "network error"
+-- Solution: Verify your SUPABASE_URL is correct and includes https:// prefix
+--
+-- Additional Resources:
+-- =====================
+--
+-- - Supabase Documentation: https://supabase.com/docs
+-- - Sky Vault GitHub: https://github.com/your-org/skyvault
+--
+
+-- The SQL schema from app-managed-schema.sql should be applied to your Supabase database
+-- Run the commands from: supabase/app-managed-schema.sql
