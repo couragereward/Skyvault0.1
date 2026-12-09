@@ -41,6 +41,7 @@ interface AppShellProps {
   profile: ProfileRecord;
   plans: PlanRecord[];
   mode: 'simulation' | 'demo' | 'supabase';
+  publicDemoMode?: boolean;
   demoNotice: string;
   legacyMigrationNotice?: string | null;
   onDismissLegacyNotice?: () => void;
@@ -74,6 +75,7 @@ export function AppShell({
   profile,
   plans,
   mode,
+  publicDemoMode = false,
   demoNotice,
   legacyMigrationNotice,
   onDismissLegacyNotice,
@@ -281,7 +283,9 @@ export function AppShell({
         {(mode === 'simulation' || mode === 'demo') && (
           <div className="px-4 sm:px-6 py-2 bg-[var(--sv-surface)] border-b border-[var(--sv-border)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--sv-text)]">
             <span>
-              <strong className="text-[var(--sv-heading)] font-semibold">Cloud Pool Active:</strong>{' '}
+              <strong className="text-[var(--sv-heading)] font-semibold">
+                {publicDemoMode ? 'Public demo:' : 'Cloud Pool Active:'}
+              </strong>{' '}
               {demoNotice}
             </span>
             <button

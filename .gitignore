@@ -8,4 +8,5 @@ coverage/
 !.env.example
 .skyvault-data/
 .skyvault-native-storage/
+spec.md
 

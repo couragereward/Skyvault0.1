@@ -10,6 +10,13 @@ import type {
   PooledProviderType,
   UnifiedStorageAdapter,
 } from '../types.ts';
+import {
+  deletePersistentObjects,
+  downloadPersistentObjectWithMetadata,
+  isPersistentObjectStorageEnabled,
+  listPersistentObjects,
+  uploadPersistentObject,
+} from '../../supabaseStorage.ts';
 
 const SIMULATED_ROOT = path.resolve(process.cwd(), '.skyvault-simulated-storage');
 
@@ -29,6 +36,7 @@ function sanitizeSegment(raw: string, fallback = 'default'): string {
 export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
   readonly provider: PooledProviderType;
   private readonly accountDir: string;
+  private readonly objectPrefix: string;
   private readonly quotaBytes: number;
   private readonly simulatedState: 'active' | 'rate_limited' | 'offline' | 'full' | 'disabled';
 
@@ -37,6 +45,7 @@ export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
     const safeUser = sanitizeSegment(ctx.namespaceUserId, 'user');
     const safeAcc = sanitizeSegment(ctx.accountId, 'account');
     this.accountDir = path.resolve(SIMULATED_ROOT, safeUser, safeAcc);
+    this.objectPrefix = `simulated/${safeUser}/${safeAcc}`;
     this.quotaBytes = Math.max(0, Math.round(ctx.quotaBytes));
     this.simulatedState = ctx.simulatedState ?? 'active';
   }
@@ -48,6 +57,27 @@ export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
       throw new Error('Invalid simulated storage key path.');
     }
     return target;
+  }
+
+  private resolveSafeObjectKey(remoteKey: string): string {
+    const safeKey = remoteKey
+      .replace(/^\/+/, '')
+      .split('/')
+      .map((segment) => sanitizeSegment(segment, '_'))
+      .join('/');
+    if (!safeKey || safeKey.split('/').some((segment) => segment === '..')) {
+      throw new Error('Invalid simulated storage key.');
+    }
+    return `${this.objectPrefix}/${safeKey}`;
+  }
+
+  private async computeUsage(): Promise<{ usedBytes: number; objectCount: number }> {
+    if (!isPersistentObjectStorageEnabled()) return this.computeDiskUsage();
+    const objects = await listPersistentObjects(this.objectPrefix);
+    return {
+      usedBytes: objects.reduce((total, object) => total + object.size, 0),
+      objectCount: objects.length,
+    };
   }
 
   private computeDiskUsage(): { usedBytes: number; objectCount: number } {
@@ -102,8 +132,10 @@ export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
         message: 'Provider is currently rate-limited (HTTP 429).',
       };
     }
-    fs.mkdirSync(this.accountDir, { recursive: true, mode: 0o700 });
-    const usage = this.computeDiskUsage();
+    if (!isPersistentObjectStorageEnabled()) {
+      fs.mkdirSync(this.accountDir, { recursive: true, mode: 0o700 });
+    }
+    const usage = await this.computeUsage();
     return {
       ok: true,
       message: `${this.provider} environment verified and ready.`,
@@ -127,10 +159,32 @@ export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
     const body = Buffer.concat(chunks);
 
     const filePath = this.resolveSafeKeyPath(key);
-    const existingSize = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
-    const current = this.computeDiskUsage();
+    let existingSize = 0;
+    let current: { usedBytes: number; objectCount: number };
+    if (isPersistentObjectStorageEnabled()) {
+      const objectKey = this.resolveSafeObjectKey(key);
+      const objects = await listPersistentObjects(this.objectPrefix);
+      existingSize = objects.find((object) => object.key === objectKey)?.size ?? 0;
+      current = {
+        usedBytes: objects.reduce((total, object) => total + object.size, 0),
+        objectCount: objects.length,
+      };
+      if (this.quotaBytes > 0 && current.usedBytes - existingSize + body.byteLength > this.quotaBytes) {
+        const err = new Error('Storage provider quota exceeded.') as Error & { status?: number };
+        err.status = 507;
+        throw err;
+      }
+      await uploadPersistentObject(objectKey, body, mimeType);
+      return {
+        remoteKey: key,
+        bytesWritten: body.byteLength,
+        etag: crypto.createHash('sha256').update(body).digest('hex'),
+      };
+    }
+    const existing = fs.existsSync(filePath) ? fs.statSync(filePath).size : 0;
+    current = this.computeDiskUsage();
 
-    if (this.quotaBytes > 0 && current.usedBytes - existingSize + body.byteLength > this.quotaBytes) {
+    if (this.quotaBytes > 0 && current.usedBytes - existing + body.byteLength > this.quotaBytes) {
       const err = new Error('Storage provider quota exceeded.') as Error & { status?: number };
       err.status = 507;
       throw err;
@@ -158,6 +212,15 @@ export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
       err.status = 503;
       throw err;
     }
+    if (isPersistentObjectStorageEnabled()) {
+      const object = await downloadPersistentObjectWithMetadata(this.resolveSafeObjectKey(key));
+      if (!object) throw new Error(`Storage object not found: ${key}`);
+      return {
+        stream: Readable.from([object.body]),
+        contentLength: object.body.byteLength,
+        contentType: object.contentType || 'application/octet-stream',
+      };
+    }
     const filePath = this.resolveSafeKeyPath(key);
     if (!fs.existsSync(filePath)) {
       throw new Error(`Storage object not found: ${key}`);
@@ -181,6 +244,10 @@ export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
   }
 
   async delete(key: string): Promise<void> {
+    if (isPersistentObjectStorageEnabled()) {
+      await deletePersistentObjects([this.resolveSafeObjectKey(key)]);
+      return;
+    }
     const filePath = this.resolveSafeKeyPath(key);
     if (fs.existsSync(filePath)) {
       fs.rmSync(filePath, { force: true });
@@ -192,11 +259,16 @@ export class SimulatedDiskStorageAdapter implements UnifiedStorageAdapter {
   }
 
   async exists(key: string): Promise<boolean> {
+    if (isPersistentObjectStorageEnabled()) {
+      const objectKey = this.resolveSafeObjectKey(key);
+      const objects = await listPersistentObjects(this.objectPrefix);
+      return objects.some((object) => object.key === objectKey);
+    }
     return fs.existsSync(this.resolveSafeKeyPath(key));
   }
 
   async getUsage(): Promise<AdapterUsageResult> {
-    const usage = this.computeDiskUsage();
+    const usage = await this.computeUsage();
     return {
       usedBytes: usage.usedBytes,
       totalBytes: this.quotaBytes,

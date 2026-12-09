@@ -44,6 +44,9 @@ import { getProviderAdapter } from './server/providers/adapters.ts';
 import { getProviderDefinition, listProviderDefinitions } from './server/providers/registry.ts';
 import { checkSviRateLimit, runSviChat } from './server/sviEngine.ts';
 import { workspaceStore } from './server/workspaceStore.ts';
+import { initializeApplicationPersistence } from './server/stateBootstrap.ts';
+import { isPublicDemoMode } from './server/deploymentMode.ts';
+import { flushSupabaseStateWrites, isSupabaseStatePersistenceEnabled } from './server/supabaseState.ts';
 import type {
   ActiveCloudProvider,
   CloudProvider,
@@ -215,9 +218,9 @@ function resolveSimulatedConnectionInput(
 
 function logStartupEnvironmentStatus(): void {
   const checks = [
-    `Mode=SIMULATION (Google Drive, Dropbox, OneDrive, Box)`,
+    `Mode=${isPublicDemoMode() ? 'PUBLIC_READ_ONLY_DEMO' : 'SIMULATION (Google Drive, Dropbox, OneDrive, Box)'}`,
     `Firebase=${firebaseConfig.projectId}`,
-    `EncryptionVault=${isEncryptionKeyEnvConfigured() ? 'ENV' : 'RUNTIME_FILE'}`,
+    `EncryptionVault=${isPublicDemoMode() ? 'DISABLED' : isEncryptionKeyEnvConfigured() ? 'ENV' : 'RUNTIME_FILE'}`,
     `GeminiSVI=${process.env.GEMINI_API_KEY?.trim() ? 'READY' : 'UNSET'}`,
     `Payments=${process.env.PAYSTACK_SECRET_KEY?.trim() || process.env.FLUTTERWAVE_SECRET_KEY?.trim() ? 'LIVE_GATEWAY' : 'SIMULATION'}`,
     `MaxAccountsPerProvider=${getMaxFreeAccountsPerProvider()}`,
@@ -225,10 +228,17 @@ function logStartupEnvironmentStatus(): void {
   console.log(`[SkyVault Startup] ${checks.join(' | ')}`);
 }
 
-async function startServer() {
+export async function createServerApp() {
+  await initializeApplicationPersistence();
+  if (
+    process.env.NODE_ENV === 'production' &&
+    !isPublicDemoMode() &&
+    !isEncryptionKeyEnvConfigured()
+  ) {
+    throw new Error('ENCRYPTION_KEY or TOKEN_ENCRYPTION_KEY is required in production.');
+  }
   logStartupEnvironmentStatus();
   const app = express();
-  const port = Number(process.env.PORT ?? 3000);
 
   app.set('trust proxy', true);
 
@@ -238,6 +248,29 @@ async function startServer() {
     const startMs = Date.now();
     (req as Request & { requestId?: string }).requestId = requestId;
     res.setHeader('X-Request-Id', requestId);
+
+    if (isSupabaseStatePersistenceEnabled()) {
+      const sendJson = res.json.bind(res);
+      res.json = ((body?: unknown) => {
+        void flushSupabaseStateWrites()
+          .then(() => sendJson(body))
+          .catch((error: unknown) => {
+            console.error(
+              `[PERSISTENCE_ERR] ${JSON.stringify({
+                requestId,
+                error: error instanceof Error ? error.message : String(error),
+              })}`,
+            );
+            if (res.headersSent) {
+              res.destroy(error instanceof Error ? error : new Error(String(error)));
+              return;
+            }
+            res.status(503);
+            sendJson({ error: 'Persistent storage is temporarily unavailable.', requestId });
+          });
+        return res;
+      }) as Response['json'];
+    }
 
     res.on('finish', () => {
       if (req.originalUrl.startsWith('/api/')) {
@@ -286,6 +319,16 @@ async function startServer() {
     next();
   });
 
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    const token = extractBearerToken(req);
+    const profile = token ? workspaceStore.verifySession(token) : null;
+    if (profile) {
+      workspaceStore.runWithRequestProfile(profile, () => next());
+      return;
+    }
+    next();
+  });
+
   app.use(
     express.json({
       limit: '25mb',
@@ -295,6 +338,20 @@ async function startServer() {
     }),
   );
 
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (
+      isPublicDemoMode() &&
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
+      !['/api/auth/login', '/api/auth/logout'].includes(req.path)
+    ) {
+      res.status(403).json({
+        error: 'This public demo is read-only. Changes are disabled and are not saved.',
+      });
+      return;
+    }
+    next();
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', service: 'sky-vault' });
   });
@@ -302,8 +359,10 @@ async function startServer() {
   app.get('/api/auth/bootstrap', (_req: Request, res: Response) => {
     res.json({
       mode: 'simulation',
-      firebase_configured: Boolean(firebaseConfig.projectId && firebaseConfig.apiKey),
-      firebase_project_id: firebaseConfig.projectId,
+      public_demo_mode: isPublicDemoMode(),
+      firebase_configured:
+        !isPublicDemoMode() && Boolean(firebaseConfig.projectId && firebaseConfig.apiKey),
+      firebase_project_id: isPublicDemoMode() ? undefined : firebaseConfig.projectId,
     });
   });
 
@@ -407,11 +466,11 @@ async function startServer() {
     res.json({ profile });
   });
 
-  app.delete('/api/auth/account', (req: Request, res: Response) => {
+  app.delete('/api/auth/account', async (req: Request, res: Response) => {
     const profile = requireUserSession(req, res);
     if (!profile) return;
     try {
-      const result = workspaceStore.deleteUserAccount(profile.user_id);
+      const result = await workspaceStore.deleteUserAccount(profile.user_id);
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to delete account' });
@@ -788,7 +847,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/pooled/uploads/init', (req: Request, res: Response) => {
+  app.post('/api/pooled/uploads/init', async (req: Request, res: Response) => {
     const profile = requireUserSession(req, res);
     if (!profile) return;
     if (!uploadRateLimit(`upinit:${profile.user_id}`)) {
@@ -802,7 +861,7 @@ async function startServer() {
         return;
       }
       const ent = workspaceStore.getEntitlements(profile.user_id);
-      const session = initResumableUpload({
+      const session = await initResumableUpload({
         userId: profile.user_id,
         fileName: parsed.data.fileName,
         mimeType: parsed.data.mimeType,
@@ -830,7 +889,7 @@ async function startServer() {
   app.put(
     '/api/pooled/uploads/:uploadId/part/:partIndex',
     express.raw({ type: 'application/octet-stream', limit: '16mb' }),
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       const profile = requireUserSession(req, res);
       if (!profile) return;
       if (!uploadRateLimit(`uppart:${profile.user_id}`)) {
@@ -841,7 +900,7 @@ async function startServer() {
         const uploadId = String(req.params.uploadId);
         const partIndex = Number.parseInt(String(req.params.partIndex), 10);
         const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from([]);
-        const session = saveResumableUploadPart(profile.user_id, uploadId, partIndex, buf);
+        const session = await saveResumableUploadPart(profile.user_id, uploadId, partIndex, buf);
         res.json({
           uploadId: session.uploadId,
           partIndex,
@@ -882,11 +941,17 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/pooled/uploads/:uploadId', (req: Request, res: Response) => {
+  app.delete('/api/pooled/uploads/:uploadId', async (req: Request, res: Response) => {
     const profile = requireUserSession(req, res);
     if (!profile) return;
-    pooledStore.deleteUploadSession(String(req.params.uploadId), profile.user_id);
-    res.json({ aborted: true });
+    try {
+      await pooledStore.deleteUploadSession(String(req.params.uploadId), profile.user_id);
+      res.json({ aborted: true });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Unable to abort upload session.',
+      });
+    }
   });
 
   app.post('/api/pooled/upload', async (req: Request, res: Response) => {
@@ -1195,7 +1260,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/native-storage/upload', (req: Request, res: Response) => {
+  app.post('/api/native-storage/upload', async (req: Request, res: Response) => {
     const profile = requireUserSession(req, res);
     if (!profile) return;
     if (!uploadRateLimit(`natup:${profile.user_id}`)) {
@@ -1211,7 +1276,7 @@ async function startServer() {
         ? Buffer.from(contentBase64, 'base64')
         : Buffer.from(`Sky Vault Native File: ${name}`, 'utf8');
 
-      const file = workspaceStore.uploadNativeFile({
+      const file = await workspaceStore.uploadNativeFile({
         name,
         folder_path: folderPath,
         mime_type: mimeType,
@@ -1223,11 +1288,11 @@ async function startServer() {
     }
   });
 
-  app.get('/api/native-storage/files/:id/download', (req: Request, res: Response) => {
+  app.get('/api/native-storage/files/:id/download', async (req: Request, res: Response) => {
     const profile = requireUserSession(req, res);
     if (!profile) return;
     try {
-      const { file, buffer } = workspaceStore.readNativeFile(String(req.params.id));
+      const { file, buffer } = await workspaceStore.readNativeFile(String(req.params.id));
       res.setHeader('Content-Type', file.mime_type);
       res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(file.name)}"`);
       res.setHeader('X-Content-SHA256', file.sha256_checksum);
@@ -1237,11 +1302,11 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/native-storage/files/:id', (req: Request, res: Response) => {
+  app.delete('/api/native-storage/files/:id', async (req: Request, res: Response) => {
     const profile = requireUserSession(req, res);
     if (!profile) return;
     try {
-      const out = workspaceStore.deleteNativeFile(String(req.params.id));
+      const out = await workspaceStore.deleteNativeFile(String(req.params.id));
       res.json(out);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Delete failed' });
@@ -1331,7 +1396,7 @@ async function startServer() {
         return;
       }
 
-      const alreadyVerified = workspaceStore.getSubscriptionByReference(reference);
+      const alreadyVerified = workspaceStore.getSubscriptionByReference(reference, activeUser.user_id);
       if (alreadyVerified) {
         const ws = workspaceStore.getWorkspace(activeUser.user_id);
         res.json({
@@ -1580,7 +1645,18 @@ async function startServer() {
       }
 
       if (event === 'refund.processed') {
-        workspaceStore.applySubscriptionLifecycle('refund_latest');
+        const refundReference = String(data.reference ?? '');
+        const subscription = refundReference
+          ? workspaceStore.getSubscriptionByReference(refundReference)
+          : undefined;
+        const userProfile = subscription
+          ? workspaceStore.getProfileById(subscription.user_id)
+          : null;
+        if (userProfile) {
+          workspaceStore.runWithRequestProfile(userProfile, () =>
+            workspaceStore.applySubscriptionLifecycle('refund_latest'),
+          );
+        }
         res.json({ received: true, handled: 'refund.processed' });
         return;
       }
@@ -1610,6 +1686,7 @@ async function startServer() {
           gateway_reference: txRef,
           amount_ngn: Number(req.body?.data?.amount ?? 0),
           verification_note: 'Verified via Flutterwave webhook',
+          intended_user_id: pending.user_id,
         });
       }
     }
@@ -1967,7 +2044,7 @@ async function startServer() {
   /* ==========================================================================
      FILES, BACKUPS, RECOVERY & SVI ASSISTANT (BEARER REQUIRED)
      ========================================================================== */
-  app.post('/api/files/upload', (req: Request, res: Response) => {
+  app.post('/api/files/upload', async (req: Request, res: Response) => {
     const profile = requireUserSession(req, res);
     if (!profile) return;
     if (!uploadRateLimit(`fup:${profile.user_id}`)) {
@@ -1981,7 +2058,7 @@ async function startServer() {
         res.status(400).json({ error: 'Valid file name is required' });
         return;
       }
-      const result = workspaceStore.uploadFile({
+      const result = await workspaceStore.uploadFile({
         name,
         drawer_slug: (drawer_slug ?? 'other') as DrawerSlug,
         provider: (provider ?? 'sky_vault') as FileLocationProvider,
@@ -2192,6 +2269,12 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createServerApp();
+  const port = Number(process.env.PORT ?? 3000);
   const syncScheduler = startPooledSyncScheduler();
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`Sky Vault server listening on http://0.0.0.0:${port}`);
@@ -2205,9 +2288,11 @@ async function startServer() {
   process.once('SIGTERM', shutdown);
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Sky Vault server:', err);
-  process.exit(1);
-});
+if (process.env.VERCEL !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start Sky Vault server:', err);
+    process.exit(1);
+  });
+}
 
 void Readable;

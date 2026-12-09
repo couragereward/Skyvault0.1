@@ -35,6 +35,9 @@ import {
   type PooledUserSettingsRecord,
   type SimulatedProviderSlug,
 } from './types.ts';
+import { isSupabaseStatePersistenceEnabled, persistSupabaseState } from '../supabaseState.ts';
+import { isPublicDemoMode } from '../deploymentMode.ts';
+import { deletePersistentObjects, isPersistentObjectStorageEnabled, listPersistentObjects } from '../supabaseStorage.ts';
 
 const POOLED_STATE_FILE = path.resolve(process.cwd(), '.skyvault-data', 'pooled-state.json');
 
@@ -101,6 +104,7 @@ interface PersistedPooledState {
   linkedAccounts: LinkedAccountRecord[];
   files: PooledFileRecord[];
   userSettings: PooledUserSettingsRecord[];
+  uploadSessions?: PooledUploadSession[];
 }
 
 function toPublicAccount(a: LinkedAccountRecord): PooledAccountView {
@@ -155,9 +159,32 @@ class PooledStorageStore {
   }
 
   private loadFromDisk(): void {
+    if (process.env.NODE_ENV === 'test' || isPublicDemoMode()) return;
     try {
       if (!fs.existsSync(POOLED_STATE_FILE)) return;
-      const raw = JSON.parse(fs.readFileSync(POOLED_STATE_FILE, 'utf8')) as Partial<PersistedPooledState>;
+      this.restorePersistedState(JSON.parse(fs.readFileSync(POOLED_STATE_FILE, 'utf8')));
+    } catch {
+      this.linkedAccounts = [];
+      this.files = [];
+      this.userSettings = new Map();
+    }
+  }
+
+  getPersistedStateSnapshot(): PersistedPooledState {
+    return {
+      linkedAccounts: this.linkedAccounts,
+      files: this.files,
+      userSettings: Array.from(this.userSettings.values()),
+      uploadSessions: Array.from(this.uploadSessions.values()),
+    };
+  }
+
+  restorePersistedState(value: unknown): void {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('Invalid persisted pooled storage state.');
+    }
+    const raw = value as Partial<PersistedPooledState>;
+    try {
       let cleaned = false;
       if (Array.isArray(raw.linkedAccounts)) {
         this.linkedAccounts = raw.linkedAccounts
@@ -210,25 +237,34 @@ class PooledStorageStore {
       if (Array.isArray(raw.userSettings)) {
         this.userSettings = new Map(raw.userSettings.map((s) => [s.userId, s]));
       }
+      if (Array.isArray(raw.uploadSessions)) {
+        this.uploadSessions = new Map(
+          raw.uploadSessions
+            .filter((session) => Date.now() <= Date.parse(session.expiresAt))
+            .map((session) => [session.uploadId, session]),
+        );
+      }
       if (cleaned) {
         this.saveToDisk();
       }
-    } catch {
-      this.linkedAccounts = [];
-      this.files = [];
-      this.userSettings = new Map();
+    } catch (error) {
+      throw new Error(
+        `Failed to restore persisted pooled storage state: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
   private saveToDisk(): void {
+    if (process.env.NODE_ENV === 'test' || isPublicDemoMode()) return;
+    const snapshot = this.getPersistedStateSnapshot();
+    if (isSupabaseStatePersistenceEnabled()) {
+      persistSupabaseState('pooled', snapshot);
+      return;
+    }
+
     try {
       const dir = path.dirname(POOLED_STATE_FILE);
       fs.mkdirSync(dir, { recursive: true });
-      const snapshot: PersistedPooledState = {
-        linkedAccounts: this.linkedAccounts,
-        files: this.files,
-        userSettings: Array.from(this.userSettings.values()),
-      };
       fs.writeFileSync(POOLED_STATE_FILE, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
     } catch {
       // Ignore write errors in read-only sandbox environments
@@ -1048,7 +1084,7 @@ class PooledStorageStore {
   /* ========================================================================
      CHUNKED / RESUMABLE UPLOAD SESSIONS
      ======================================================================== */
-  createUploadSession(input: {
+  async createUploadSession(input: {
     userId: string;
     fileName: string;
     mimeType: string;
@@ -1057,11 +1093,14 @@ class PooledStorageStore {
     remotePath?: string;
     totalSize: number;
     chunkSize: number;
-  }): PooledUploadSession {
-    this.pruneExpiredUploadSessions();
+  }): Promise<PooledUploadSession> {
+    await this.pruneExpiredUploadSessions();
     const uploadId = `pupl-${crypto.randomBytes(10).toString('hex')}`;
-    const tempDir = path.join(os.tmpdir(), 'skyvault-uploads', uploadId);
-    fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
+    const storagePrefix = isPersistentObjectStorageEnabled()
+      ? `uploads/${input.userId.replace(/[^a-zA-Z0-9_-]/g, '_')}/${uploadId}`
+      : undefined;
+    const tempDir = storagePrefix ? '' : path.join(os.tmpdir(), 'skyvault-uploads', uploadId);
+    if (tempDir) fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
     const now = Date.now();
     const session: PooledUploadSession = {
       uploadId,
@@ -1077,30 +1116,32 @@ class PooledStorageStore {
       partsReceived: [],
       partChecksums: {},
       tempDir,
+      storagePrefix,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + 1000 * 60 * 60 * 6).toISOString(),
     };
     this.uploadSessions.set(uploadId, session);
+    this.saveToDisk();
     return session;
   }
 
-  getUploadSession(uploadId: string, userId: string): PooledUploadSession | null {
+  async getUploadSession(uploadId: string, userId: string): Promise<PooledUploadSession | null> {
     const session = this.uploadSessions.get(uploadId);
     if (!session || session.userId !== userId) return null;
     if (Date.now() > Date.parse(session.expiresAt)) {
-      this.deleteUploadSession(uploadId, userId);
+      await this.deleteUploadSession(uploadId, userId);
       return null;
     }
     return session;
   }
 
-  recordUploadPart(
+  async recordUploadPart(
     uploadId: string,
     userId: string,
     partIndex: number,
     checksum: string,
-  ): PooledUploadSession {
-    const session = this.getUploadSession(uploadId, userId);
+  ): Promise<PooledUploadSession> {
+    const session = await this.getUploadSession(uploadId, userId);
     if (!session) {
       throw new Error('Upload session not found or expired.');
     }
@@ -1109,37 +1150,41 @@ class PooledStorageStore {
       session.partsReceived.sort((a, b) => a - b);
     }
     session.partChecksums[partIndex] = checksum;
+    this.saveToDisk();
     return session;
   }
 
-  deleteUploadSession(uploadId: string, userId?: string): void {
+  async deleteUploadSession(uploadId: string, userId?: string): Promise<void> {
     const session = this.uploadSessions.get(uploadId);
     if (!session) return;
     if (userId && session.userId !== userId) return;
-    this.uploadSessions.delete(uploadId);
-    try {
-      fs.rmSync(session.tempDir, { recursive: true, force: true });
-    } catch {
-      // ignore temp cleanup failure
+    if (session.storagePrefix) {
+      const objects = await listPersistentObjects(session.storagePrefix);
+      await deletePersistentObjects(objects.map((object) => object.key));
     }
+    this.uploadSessions.delete(uploadId);
+    if (session.tempDir) {
+      fs.rmSync(session.tempDir, { recursive: true, force: true });
+    }
+    this.saveToDisk();
   }
 
-  pruneExpiredUploadSessions(): void {
+  async pruneExpiredUploadSessions(): Promise<void> {
     const now = Date.now();
     for (const [id, session] of this.uploadSessions.entries()) {
       if (now > Date.parse(session.expiresAt)) {
-        this.deleteUploadSession(id);
+        await this.deleteUploadSession(id);
       }
     }
   }
 
-  deleteAllUserData(userId: string): void {
+  async deleteAllUserData(userId: string): Promise<void> {
     this.linkedAccounts = this.linkedAccounts.filter((a) => a.userId !== userId);
     this.files = this.files.filter((f) => f.userId !== userId);
     this.userSettings.delete(userId);
     for (const [id, session] of this.uploadSessions.entries()) {
       if (session.userId === userId) {
-        this.deleteUploadSession(id);
+        await this.deleteUploadSession(id);
       }
     }
     this.saveToDisk();

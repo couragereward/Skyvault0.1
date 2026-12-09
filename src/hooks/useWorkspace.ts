@@ -76,6 +76,7 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export interface BootstrapStatus {
   mode: 'simulation';
+  public_demo_mode: boolean;
   firebase_configured: boolean;
   firebase_project_id?: string;
 }

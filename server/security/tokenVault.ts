@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CloudProvider } from '../../src/types/skyvault.ts';
+import { isSupabaseStatePersistenceEnabled, persistSupabaseState } from '../supabaseState.ts';
+import { isPublicDemoMode } from '../deploymentMode.ts';
 
 export interface StoredProviderCredentials {
   account_id: string;
@@ -60,6 +62,9 @@ function resolveMasterKey(keyVersion?: string): Buffer {
   if (configured) {
     return parseKeyMaterial(configured);
   }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('ENCRYPTION_KEY or TOKEN_ENCRYPTION_KEY is required in production.');
+  }
 
   fs.mkdirSync(DATA_DIR, { recursive: true });
   if (fs.existsSync(RUNTIME_KEY_FILE)) {
@@ -82,6 +87,7 @@ class EncryptedTokenVault {
   }
 
   private loadFromDisk(): void {
+    if (process.env.NODE_ENV === 'test' || isPublicDemoMode()) return;
     try {
       if (!fs.existsSync(VAULT_FILE)) return;
       const parsed = JSON.parse(fs.readFileSync(VAULT_FILE, 'utf8')) as Record<string, EncryptedEnvelope>;
@@ -96,12 +102,31 @@ class EncryptedTokenVault {
   }
 
   private saveToDisk(): void {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const obj: Record<string, EncryptedEnvelope> = {};
-    for (const [k, v] of this.entries.entries()) {
-      obj[k] = v;
+    if (process.env.NODE_ENV === 'test' || isPublicDemoMode()) return;
+    const snapshot = this.getPersistedStateSnapshot();
+    if (isSupabaseStatePersistenceEnabled()) {
+      persistSupabaseState('token-vault', snapshot);
+      return;
     }
-    fs.writeFileSync(VAULT_FILE, JSON.stringify(obj, null, 2), { mode: 0o600 });
+
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(VAULT_FILE, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+  }
+
+  getPersistedStateSnapshot(): Record<string, EncryptedEnvelope> {
+    return Object.fromEntries(this.entries.entries());
+  }
+
+  restorePersistedState(value: unknown): void {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('Invalid persisted token vault state.');
+    }
+    this.entries.clear();
+    for (const [key, envelope] of Object.entries(value as Record<string, EncryptedEnvelope>)) {
+      if (envelope && envelope.v === 1 && envelope.iv && envelope.tag && envelope.data) {
+        this.entries.set(key, envelope);
+      }
+    }
   }
 
   private encrypt(payload: StoredProviderCredentials): EncryptedEnvelope {

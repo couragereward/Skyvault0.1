@@ -151,6 +151,7 @@ export interface SubscriptionRecord {
 
 export interface CloudAccountRecord {
   id: string;
+  owner_user_id?: string;
   provider: CloudProvider;
   account_label: string;
   account_email: string;
@@ -171,6 +172,7 @@ export interface CloudAccountRecord {
 
 export interface NativeVaultFolderRecord {
   id: string;
+  owner_user_id?: string;
   path: string;
   name: string;
   parent_path: string;
@@ -179,6 +181,7 @@ export interface NativeVaultFolderRecord {
 
 export interface NativeVaultFileRecord {
   id: string;
+  owner_user_id?: string;
   name: string;
   folder_path: string;
   mime_type: string;
@@ -212,6 +215,7 @@ export interface DrawerRecord {
 
 export interface VaultFileRecord {
   id: string;
+  owner_user_id?: string;
   drawer_slug: DrawerSlug;
   cloud_account_id: string | null;
   account_label?: string;
@@ -236,6 +240,7 @@ export interface VaultFileRecord {
 
 export interface BackupRunRecord {
   id: string;
+  owner_user_id?: string;
   device_name: string;
   window_label: '08:00 AM Window' | '08:00 PM Window' | 'Manual Retry';
   status: 'verified' | 'waiting_wifi' | 'failed' | 'running';
@@ -249,6 +254,7 @@ export interface BackupRunRecord {
 
 export interface BackupExclusionRecord {
   id: string;
+  owner_user_id?: string;
   folder_path: string;
   reason: string;
   created_at: string;
@@ -256,6 +262,7 @@ export interface BackupExclusionRecord {
 
 export interface RecoveryJobRecord {
   id: string;
+  owner_user_id?: string;
   target_type: 'restore_to_account' | 'download_pc' | 'integrity_check';
   target_provider: FileLocationProvider | null;
   file_ids: string[];
@@ -289,6 +296,7 @@ export type PendingSviActionType =
 
 export interface PendingSviAction {
   action_id: string;
+  owner_user_id?: string;
   action_type: PendingSviActionType;
   file_id: string;
   file_name: string;
@@ -324,6 +332,7 @@ export interface GatewayAvailability {
 
 export interface WorkspacePayload {
   mode: 'simulation';
+  public_demo_mode: boolean;
   demo_notice: string;
   legacy_migration_notice?: string | null;
   feature_flags: {

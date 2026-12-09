@@ -1,5 +1,5 @@
--- Initial database contract for Sky Vault's app-managed account model.
--- Server-only access is required; application persistence still needs a server adapter.
+-- Optional schema for persistent Supabase deployments.
+-- The public read-only demo does not require or access this database.
 
 create table if not exists public.skyvault_app_users (
   user_id text primary key,
@@ -92,3 +92,7 @@ revoke all on function public.skyvault_write_app_state(text, jsonb, bigint)
   from public, anon, authenticated;
 grant execute on function public.skyvault_write_app_state(text, jsonb, bigint)
   to service_role;
+
+insert into storage.buckets (id, name, public)
+values ('skyvault-app-data', 'skyvault-app-data', false)
+on conflict (id) do update set public = false;

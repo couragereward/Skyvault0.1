@@ -82,10 +82,10 @@ describe('SkyVault Simulated Cloud Storage, Admin Security & Billing Simulation'
     process.env.ENCRYPTION_KEY_VERSION = 'v1';
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     setTestAdapterResolver(null);
     for (const uid of createdUserIds.splice(0)) {
-      pooledStore.deleteAllUserData(uid);
+      await pooledStore.deleteAllUserData(uid);
     }
     for (const key of Object.keys(process.env)) {
       if (!(key in envBackup)) {
@@ -93,6 +93,55 @@ describe('SkyVault Simulated Cloud Storage, Admin Security & Billing Simulation'
       }
     }
     Object.assign(process.env, envBackup);
+  });
+
+  it('isolates authenticated profiles and workspace records across concurrent requests', async () => {
+    const first = workspaceStore.registerAccount({
+      full_name: 'First User',
+      email: `first-${crypto.randomUUID()}@example.test`,
+      password: 'first-user-password-1',
+    });
+    const second = workspaceStore.registerAccount({
+      full_name: 'Second User',
+      email: `second-${crypto.randomUUID()}@example.test`,
+      password: 'second-user-password-2',
+    });
+
+    const firstExclusion = await workspaceStore.runWithRequestProfile(first.profile, () =>
+      workspaceStore.addBackupExclusion('/first-only', 'first account data'),
+    );
+    expect(() =>
+      workspaceStore.runWithRequestProfile(second.profile, () =>
+        workspaceStore.removeBackupExclusion(firstExclusion.id),
+      ),
+    ).toThrow('Exclusion rule not found');
+
+    const readWorkspace = (profile: typeof first.profile) =>
+      workspaceStore.runWithRequestProfile(profile, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return {
+          profile: workspaceStore.getWorkspace().profile,
+          backupState: workspaceStore.getBackupState(),
+        };
+      });
+
+    const [firstWorkspace, secondWorkspace] = await Promise.all([
+      readWorkspace(first.profile),
+      readWorkspace(second.profile),
+    ]);
+
+    expect(firstWorkspace.profile.user_id).toBe(first.profile.user_id);
+    expect(secondWorkspace.profile.user_id).toBe(second.profile.user_id);
+    expect(firstWorkspace.backupState.exclusions.map((item) => item.folder_path)).toEqual([
+      '/first-only',
+    ]);
+    expect(secondWorkspace.backupState.exclusions).toEqual([]);
+
+    await workspaceStore.runWithRequestProfile(first.profile, () =>
+      workspaceStore.applySubscriptionLifecycle('expire_subscription'),
+    );
+    expect(workspaceStore.getEntitlements(first.profile.user_id).subscription_status).toBe('expired');
+    expect(workspaceStore.getEntitlements(second.profile.user_id).subscription_status).toBe('free');
   });
 
   it('supports genuine SimulatedDiskStorageAdapter upload, download, delete, quota overflow (507), rate limit (429), and offline (503)', async () => {
@@ -358,7 +407,7 @@ describe('SkyVault Simulated Cloud Storage, Admin Security & Billing Simulation'
 
     const chunkSize = 1024 * 1024;
     const totalPayload = crypto.randomBytes(1536 * 1024);
-    const session = initResumableUpload({
+    const session = await initResumableUpload({
       userId,
       fileName: 'archive-part.zip',
       mimeType: 'application/zip',
@@ -366,8 +415,8 @@ describe('SkyVault Simulated Cloud Storage, Admin Security & Billing Simulation'
       chunkSize,
     });
 
-    saveResumableUploadPart(userId, session.uploadId, 0, totalPayload.subarray(0, chunkSize));
-    saveResumableUploadPart(userId, session.uploadId, 1, totalPayload.subarray(chunkSize));
+    await saveResumableUploadPart(userId, session.uploadId, 0, totalPayload.subarray(0, chunkSize));
+    await saveResumableUploadPart(userId, session.uploadId, 1, totalPayload.subarray(chunkSize));
 
     const completed = await completeResumableUpload(userId, session.uploadId);
     expect(completed.size).toBe(totalPayload.byteLength);

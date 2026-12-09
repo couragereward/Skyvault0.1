@@ -1,0 +1,6 @@
+.env*
+spec.md
+security_spec.md
+.skyvault-data/
+.skyvault-native-storage/
+.skyvault-simulated-storage/

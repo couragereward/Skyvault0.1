@@ -7,6 +7,10 @@ import type { DrawerSlug, EntitlementSummary, PooledAccountView, PooledFileView 
 import { createStorageAdapter } from './adapters/factory.ts';
 import { pooledStore } from './pooledStore.ts';
 import {
+  downloadPersistentObject,
+  uploadPersistentObject,
+} from '../supabaseStorage.ts';
+import {
   getDefaultStarterQuotaBytes,
   isSkyVaultS3Configured,
   isStarterS3Configured,
@@ -594,7 +598,7 @@ export async function movePooledFile(
 /* ==========================================================================
    CHUNKED RESUMABLE UPLOAD SESSIONS (8 MB PARTS)
    ========================================================================== */
-export function initResumableUpload(input: {
+export async function initResumableUpload(input: {
   userId: string;
   fileName: string;
   mimeType: string;
@@ -604,7 +608,7 @@ export function initResumableUpload(input: {
   totalSize: number;
   chunkSize?: number;
   eligibility?: SubscriptionEligibility;
-}): PooledUploadSession {
+}): Promise<PooledUploadSession> {
   const candidates = getOrderedCandidates(
     input.userId,
     input.eligibility,
@@ -633,21 +637,25 @@ export function initResumableUpload(input: {
   });
 }
 
-export function saveResumableUploadPart(
+export async function saveResumableUploadPart(
   userId: string,
   uploadId: string,
   partIndex: number,
   data: Buffer,
-): PooledUploadSession {
-  const session = pooledStore.getUploadSession(uploadId, userId);
+): Promise<PooledUploadSession> {
+  const session = await pooledStore.getUploadSession(uploadId, userId);
   if (!session) {
     throw new Error('Upload session not found or expired.');
   }
   if (!Number.isInteger(partIndex) || partIndex < 0) {
     throw new Error('Invalid chunk part index.');
   }
-  const partPath = path.join(session.tempDir, `part_${partIndex}.bin`);
-  fs.writeFileSync(partPath, data, { mode: 0o600 });
+  if (session.storagePrefix) {
+    await uploadPersistentObject(`${session.storagePrefix}/part_${partIndex}.bin`, data);
+  } else {
+    const partPath = path.join(session.tempDir, `part_${partIndex}.bin`);
+    fs.writeFileSync(partPath, data, { mode: 0o600 });
+  }
   const checksum = crypto.createHash('sha256').update(data).digest('hex');
   return pooledStore.recordUploadPart(uploadId, userId, partIndex, checksum);
 }
@@ -657,7 +665,7 @@ export async function completeResumableUpload(
   uploadId: string,
   eligibility?: SubscriptionEligibility,
 ): Promise<PooledFileRecord> {
-  const session = pooledStore.getUploadSession(uploadId, userId);
+  const session = await pooledStore.getUploadSession(uploadId, userId);
   if (!session) {
     throw new Error('Upload session not found or expired.');
   }
@@ -665,30 +673,34 @@ export async function completeResumableUpload(
     ? 1
     : Math.ceil(session.totalSize / session.chunkSize);
 
-  for (let i = 0; i < expectedParts; i += 1) {
-    const partPath = path.join(session.tempDir, `part_${i}.bin`);
-    if (!fs.existsSync(partPath)) {
-      throw new Error(`Missing upload chunk part ${i}. Retry uploading missing part.`);
-    }
-  }
-
-  const assembledPath = path.join(session.tempDir, 'assembled.bin');
+  const temporaryDirectory = session.tempDir || fs.mkdtempSync(path.join(os.tmpdir(), 'skyvault-uploads-'));
+  fs.mkdirSync(temporaryDirectory, { recursive: true, mode: 0o700 });
+  const assembledPath = path.join(temporaryDirectory, 'assembled.bin');
   try {
-    const ws = fs.createWriteStream(assembledPath, { mode: 0o600 });
+    await fs.promises.writeFile(assembledPath, Buffer.alloc(0), { mode: 0o600 });
+    let assembledBytes = 0;
     for (let i = 0; i < expectedParts; i += 1) {
-      const partPath = path.join(session.tempDir, `part_${i}.bin`);
-      await new Promise<void>((resolve, reject) => {
-        const rs = fs.createReadStream(partPath);
-        rs.on('error', reject);
-        ws.on('error', reject);
-        rs.on('end', resolve);
-        rs.pipe(ws, { end: false });
-      });
+      let part: Buffer | null;
+      if (session.storagePrefix) {
+        part = await downloadPersistentObject(`${session.storagePrefix}/part_${i}.bin`);
+      } else {
+        const partPath = path.join(session.tempDir, `part_${i}.bin`);
+        part = fs.existsSync(partPath) ? await fs.promises.readFile(partPath) : null;
+      }
+      if (!part) {
+        throw new Error(`Missing upload chunk part ${i}. Retry uploading missing part.`);
+      }
+      const checksum = crypto.createHash('sha256').update(part).digest('hex');
+      if (session.partChecksums[i] !== checksum) {
+        throw new Error(`Upload chunk part ${i} failed checksum verification.`);
+      }
+      await fs.promises.appendFile(assembledPath, part);
+      assembledBytes += part.byteLength;
     }
-    await new Promise<void>((resolve, reject) => {
-      ws.on('error', reject);
-      ws.end(resolve);
-    });
+
+    if (assembledBytes !== session.totalSize) {
+      throw new Error('Assembled upload size does not match the initialized upload size.');
+    }
 
     const stat = fs.statSync(assembledPath);
     return await uploadReadableBufferFallback(
@@ -704,7 +716,10 @@ export async function completeResumableUpload(
       session.remotePath,
     );
   } finally {
-    pooledStore.deleteUploadSession(uploadId, userId);
+    await pooledStore.deleteUploadSession(uploadId, userId);
+    if (!session.tempDir) {
+      await fs.promises.rm(temporaryDirectory, { recursive: true, force: true });
+    }
   }
 }
 
@@ -976,13 +991,15 @@ export function startPooledSyncScheduler(
   const timer = setInterval(() => {
     void (async () => {
       try {
-        pooledStore.pruneExpiredUploadSessions();
+        await pooledStore.pruneExpiredUploadSessions();
         const userIds = pooledStore.listAllUserIdsWithAccounts();
         for (const uid of userIds) {
           await syncAllPooledAccountsForUser(uid).catch(() => undefined);
         }
-      } catch {
-        // Never crash the server from background sync
+      } catch (error) {
+        console.error(
+          `[POOLED_SYNC_ERR] ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     })();
   }, intervalMs);

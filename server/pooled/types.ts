@@ -170,6 +170,7 @@ export interface PooledUploadSession {
   partsReceived: number[];
   partChecksums: Record<number, string>;
   tempDir: string;
+  storagePrefix?: string;
   createdAt: string;
   expiresAt: string;
 }

@@ -39,6 +39,7 @@ export default function App() {
   } | null>(null);
 
   const {
+    bootstrapQuery,
     workspaceQuery,
     pooledStateQuery,
     pooledPresetsQuery,
@@ -147,6 +148,7 @@ export default function App() {
   ) {
     return (
       <LoginPage
+        publicDemoMode={bootstrapQuery.data?.public_demo_mode ?? true}
         themePreference={themePreference}
         adminAuthStatus={
           adminAuthStatusQuery.data ?? {
@@ -308,6 +310,7 @@ export default function App() {
       profile={workspace.profile}
       plans={workspace.plans}
       mode={workspace.mode}
+      publicDemoMode={workspace.public_demo_mode}
       demoNotice={workspace.demo_notice}
       legacyMigrationNotice={workspace.legacy_migration_notice}
       onDismissLegacyNotice={() => void dismissLegacyNotice.mutateAsync()}

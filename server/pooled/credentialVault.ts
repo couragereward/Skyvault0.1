@@ -12,7 +12,13 @@ const DATA_DIR = path.resolve(process.cwd(), '.skyvault-data');
 const RUNTIME_KEY_FILE = path.join(DATA_DIR, '.pooled-runtime.key');
 
 export function isEncryptionKeyEnvConfigured(): boolean {
-  return Boolean(process.env.ENCRYPTION_KEY?.trim() || process.env.TOKEN_ENCRYPTION_KEY?.trim());
+  const version = getCurrentKeyVersion().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+  return Boolean(
+    process.env[`ENCRYPTION_KEY_${version}`]?.trim() ||
+      process.env[`TOKEN_ENCRYPTION_KEY_${version}`]?.trim() ||
+      process.env.ENCRYPTION_KEY?.trim() ||
+      process.env.TOKEN_ENCRYPTION_KEY?.trim(),
+  );
 }
 
 export function getCurrentKeyVersion(): string {
@@ -45,6 +51,9 @@ function resolveEncryptionKey(keyVersion?: string): Buffer {
     process.env.ENCRYPTION_KEY?.trim() || process.env.TOKEN_ENCRYPTION_KEY?.trim();
   if (configured) {
     return parseRawKeyMaterial(configured);
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('ENCRYPTION_KEY or TOKEN_ENCRYPTION_KEY is required in production.');
   }
 
   // Local dev fallback: generate once in confined .skyvault-data directory with 0600 permissions

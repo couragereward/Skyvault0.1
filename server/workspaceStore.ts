@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -53,6 +54,8 @@ import {
 import { getProviderAdapter } from './providers/adapters.ts';
 import { getProviderDefinition, listProviderDefinitions } from './providers/registry.ts';
 import { tokenVault, type StoredProviderCredentials } from './security/tokenVault.ts';
+import { isSupabaseStatePersistenceEnabled, persistSupabaseState } from './supabaseState.ts';
+import { isPublicDemoMode } from './deploymentMode.ts';
 
 const ACTIVE_CLOUD_PROVIDERS = new Set<string>([
   'google_drive',
@@ -217,6 +220,8 @@ interface PendingCheckoutRecord {
 }
 
 const WORKSPACE_STATE_FILE = path.resolve(process.cwd(), '.skyvault-data', 'workspace-state.json');
+const PUBLIC_DEMO_EMAIL = 'adaeze.okonkwo@example.com';
+const PUBLIC_DEMO_SESSION_TOKEN = 'skyvault-public-read-only-demo';
 
 function hashPassword(password: string, salt?: string): { salt: string; passwordHash: string } {
   const actualSalt = salt ?? crypto.randomBytes(16).toString('hex');
@@ -249,7 +254,8 @@ interface PasswordResetRecord {
 
 class WorkspaceStore {
   private plans: PlanRecord[];
-  private profile: ProfileRecord;
+  private baseProfile: ProfileRecord;
+  private readonly requestProfile = new AsyncLocalStorage<ProfileRecord>();
   private accountsByEmail: Map<string, StoredAccountRecord>;
   private sessions: Map<string, string>;
   private adminCredential: AdminCredentialRecord | null;
@@ -259,8 +265,8 @@ class WorkspaceStore {
   private subscriptions: Array<SubscriptionRecord & { user_id?: string; user_email?: string }>;
   private pendingCheckouts: Map<string, PendingCheckoutRecord>;
   private processedWebhookKeys: Set<string>;
-  private subscriptionLifecycleState: EntitlementSummary['subscription_status'];
-  private gracePeriodEndsAt: string | null;
+  private subscriptionLifecycleByUser: Map<string, EntitlementSummary['subscription_status']>;
+  private gracePeriodByUser: Map<string, string | null>;
   private cloudAccounts: CloudAccountRecord[];
   private nativeFolders: NativeVaultFolderRecord[];
   private nativeFiles: Array<NativeVaultFileRecord & { storage_key: string }>;
@@ -273,12 +279,53 @@ class WorkspaceStore {
   private providerPolicies: SimulatedProviderPolicy[];
   private systemSettings: SystemSettingsConfig;
 
+  private get profile(): ProfileRecord {
+    return this.requestProfile.getStore() ?? this.baseProfile;
+  }
+
+  private get subscriptionLifecycleState(): EntitlementSummary['subscription_status'] {
+    return this.subscriptionLifecycleByUser.get(this.profile.user_id) ?? 'free';
+  }
+
+  private set subscriptionLifecycleState(status: EntitlementSummary['subscription_status']) {
+    this.subscriptionLifecycleByUser.set(this.profile.user_id, status);
+  }
+
+  private get gracePeriodEndsAt(): string | null {
+    return this.gracePeriodByUser.get(this.profile.user_id) ?? null;
+  }
+
+  private set gracePeriodEndsAt(value: string | null) {
+    this.gracePeriodByUser.set(this.profile.user_id, value);
+  }
+
+  private getSubscriptionLifecycleState(userId: string): EntitlementSummary['subscription_status'] {
+    return this.subscriptionLifecycleByUser.get(userId) ?? 'free';
+  }
+
+  private getGracePeriodEnd(userId: string): string | null {
+    return this.gracePeriodByUser.get(userId) ?? null;
+  }
+
+  private set profile(profile: ProfileRecord) {
+    const requestProfile = this.requestProfile.getStore();
+    if (requestProfile) {
+      Object.assign(requestProfile, profile);
+    } else {
+      this.baseProfile = profile;
+    }
+  }
+
+  runWithRequestProfile<T>(profile: ProfileRecord, callback: () => T): T {
+    return this.requestProfile.run({ ...profile }, callback);
+  }
+
   constructor() {
     this.plans = DEFAULT_PLANS.map((p) => ({ ...p, billing_intervals: [...p.billing_intervals] }));
     this.providerPolicies = DEFAULT_PROVIDER_POLICIES.map((p) => ({ ...p }));
     this.systemSettings = { ...DEFAULT_SYSTEM_SETTINGS };
 
-    this.profile = {
+    this.baseProfile = {
       user_id: 'demo-user-001',
       email: 'adaeze.okonkwo@example.com',
       full_name: 'Adaeze Okonkwo',
@@ -311,6 +358,8 @@ class WorkspaceStore {
     this.adminPasswordReset = null;
     this.pendingCheckouts = new Map();
     this.processedWebhookKeys = new Set();
+    this.subscriptionLifecycleByUser = new Map();
+    this.gracePeriodByUser = new Map();
     this.subscriptionLifecycleState = 'free';
     this.gracePeriodEndsAt = null;
 
@@ -423,44 +472,124 @@ class WorkspaceStore {
 
     this.pendingSviActions = new Map();
     this.loadPersistedState();
+    this.assignMissingOwners(this.profile.user_id);
+  }
+
+  private assignMissingOwners(userId: string): void {
+    for (const record of [
+      ...this.cloudAccounts,
+      ...this.nativeFolders,
+      ...this.nativeFiles,
+      ...this.files,
+      ...this.backupRuns,
+      ...this.backupExclusions,
+      ...this.recoveryJobs,
+    ]) {
+      record.owner_user_id ??= userId;
+    }
   }
 
   private persistState(): void {
+    if (process.env.NODE_ENV === 'test' || isPublicDemoMode()) return;
+    const snapshot = this.getPersistedStateSnapshot();
+    if (isSupabaseStatePersistenceEnabled()) {
+      persistSupabaseState('workspace', snapshot);
+      return;
+    }
+
     try {
       fs.mkdirSync(path.dirname(WORKSPACE_STATE_FILE), { recursive: true });
-      const snapshot = {
-        plans: this.plans,
-        profile: this.profile,
-        accountsByEmail: Array.from(this.accountsByEmail.entries()),
-        adminCredential: this.adminCredential,
-        userPasswordResets: Array.from(this.userPasswordResets.entries()),
-        adminPasswordReset: this.adminPasswordReset,
-        subscriptions: this.subscriptions,
-        pendingCheckouts: Array.from(this.pendingCheckouts.entries()),
-        processedWebhookKeys: Array.from(this.processedWebhookKeys),
-        subscriptionLifecycleState: this.subscriptionLifecycleState,
-        gracePeriodEndsAt: this.gracePeriodEndsAt,
-        providerPolicies: this.providerPolicies,
-        systemSettings: this.systemSettings,
-        cloudAccounts: this.cloudAccounts,
-        nativeFolders: this.nativeFolders,
-        nativeFiles: this.nativeFiles,
-        files: this.files,
-        backupRuns: this.backupRuns,
-        backupExclusions: this.backupExclusions,
-        recoveryJobs: this.recoveryJobs,
-        auditLog: this.auditLog,
-      };
       fs.writeFileSync(WORKSPACE_STATE_FILE, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
     } catch {
       // Ignore persistence write error in restricted fs
     }
   }
 
+  getPersistedStateSnapshot(): Record<string, unknown> {
+    return {
+      plans: this.plans,
+      profile: this.baseProfile,
+      accountsByEmail: Array.from(this.accountsByEmail.entries()),
+      sessions: Array.from(this.sessions.entries()),
+      adminCredential: this.adminCredential,
+      adminSessions: Array.from(this.adminSessions.entries()),
+      userPasswordResets: Array.from(this.userPasswordResets.entries()),
+      adminPasswordReset: this.adminPasswordReset,
+      subscriptions: this.subscriptions,
+      pendingCheckouts: Array.from(this.pendingCheckouts.entries()),
+      processedWebhookKeys: Array.from(this.processedWebhookKeys),
+      subscriptionLifecycleState: this.getSubscriptionLifecycleState(this.baseProfile.user_id),
+      gracePeriodEndsAt: this.getGracePeriodEnd(this.baseProfile.user_id),
+      subscriptionLifecycleByUser: Array.from(this.subscriptionLifecycleByUser.entries()),
+      gracePeriodByUser: Array.from(this.gracePeriodByUser.entries()),
+      providerPolicies: this.providerPolicies,
+      systemSettings: this.systemSettings,
+      cloudAccounts: this.cloudAccounts,
+      nativeFolders: this.nativeFolders,
+      nativeFiles: this.nativeFiles,
+      files: this.files,
+      backupRuns: this.backupRuns,
+      backupExclusions: this.backupExclusions,
+      recoveryJobs: this.recoveryJobs,
+      auditLog: this.auditLog,
+      pendingSviActions: Array.from(this.pendingSviActions.entries()),
+    };
+  }
+
+  prepareFreshProductionState(): void {
+    const guestProfile: ProfileRecord = {
+      user_id: 'production-guest',
+      email: 'guest@skyvault.local',
+      full_name: 'Sky Vault User',
+      role: 'user',
+      plan_id: 'free',
+      theme_preference: 'system',
+      vault_used_bytes: 0,
+      account_status: 'active',
+      quota_override_bytes: null,
+    };
+
+    this.profile = guestProfile;
+    this.accountsByEmail.clear();
+    this.sessions.clear();
+    this.adminCredential = null;
+    this.adminSessions.clear();
+    this.userPasswordResets.clear();
+    this.adminPasswordReset = null;
+    this.subscriptions = [];
+    this.pendingCheckouts.clear();
+    this.processedWebhookKeys.clear();
+    this.subscriptionLifecycleByUser.clear();
+    this.gracePeriodByUser.clear();
+    this.subscriptionLifecycleState = 'free';
+    this.gracePeriodEndsAt = null;
+    this.cloudAccounts = [];
+    this.nativeFolders = [];
+    this.nativeFiles = [];
+    this.files = [];
+    this.backupRuns = [];
+    this.backupExclusions = [];
+    this.recoveryJobs = [];
+    this.auditLog = [];
+    this.pendingSviActions.clear();
+  }
+
   private loadPersistedState(): void {
+    if (process.env.NODE_ENV === 'test' || isPublicDemoMode()) return;
     try {
       if (!fs.existsSync(WORKSPACE_STATE_FILE)) return;
-      const raw = JSON.parse(fs.readFileSync(WORKSPACE_STATE_FILE, 'utf8')) as Record<string, unknown>;
+      this.restorePersistedState(JSON.parse(fs.readFileSync(WORKSPACE_STATE_FILE, 'utf8')));
+    } catch {
+      // Fall back cleanly to initial state if corrupt
+    }
+  }
+
+  restorePersistedState(value: unknown): void {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('Invalid persisted workspace state.');
+    }
+    const raw = value as Record<string, unknown>;
+    try {
       if (Array.isArray(raw.plans) && raw.plans.length > 0) this.plans = raw.plans as PlanRecord[];
       if (raw.profile && typeof raw.profile === 'object') {
         this.profile = { ...(raw.profile as ProfileRecord), role: 'user' };
@@ -472,6 +601,12 @@ class WorkspaceStore {
             { ...v, profile: { ...v.profile, role: 'user' } },
           ]),
         );
+      }
+      if (Array.isArray(raw.sessions)) {
+        this.sessions = new Map(raw.sessions as Array<[string, string]>);
+      }
+      if (Array.isArray(raw.adminSessions)) {
+        this.adminSessions = new Map(raw.adminSessions as Array<[string, number]>);
       }
       if (raw.adminCredential && typeof raw.adminCredential === 'object') {
         const cred = raw.adminCredential as Partial<AdminCredentialRecord>;
@@ -502,10 +637,18 @@ class WorkspaceStore {
       if (Array.isArray(raw.processedWebhookKeys)) {
         this.processedWebhookKeys = new Set(raw.processedWebhookKeys as string[]);
       }
-      if (typeof raw.subscriptionLifecycleState === 'string') {
+      if (Array.isArray(raw.subscriptionLifecycleByUser)) {
+        this.subscriptionLifecycleByUser = new Map(
+          raw.subscriptionLifecycleByUser as Array<
+            [string, EntitlementSummary['subscription_status']]
+          >,
+        );
+      } else if (typeof raw.subscriptionLifecycleState === 'string') {
         this.subscriptionLifecycleState = raw.subscriptionLifecycleState as EntitlementSummary['subscription_status'];
       }
-      if (raw.gracePeriodEndsAt === null || typeof raw.gracePeriodEndsAt === 'string') {
+      if (Array.isArray(raw.gracePeriodByUser)) {
+        this.gracePeriodByUser = new Map(raw.gracePeriodByUser as Array<[string, string | null]>);
+      } else if (raw.gracePeriodEndsAt === null || typeof raw.gracePeriodEndsAt === 'string') {
         this.gracePeriodEndsAt = raw.gracePeriodEndsAt;
       }
       if (Array.isArray(raw.providerPolicies) && raw.providerPolicies.length > 0) {
@@ -546,6 +689,12 @@ class WorkspaceStore {
       }
       if (Array.isArray(raw.recoveryJobs)) this.recoveryJobs = raw.recoveryJobs as RecoveryJobRecord[];
       if (Array.isArray(raw.auditLog)) this.auditLog = raw.auditLog as AuditLogRecord[];
+      if (Array.isArray(raw.pendingSviActions)) {
+        this.pendingSviActions = new Map(raw.pendingSviActions as Array<[string, PendingSviAction]>);
+        for (const action of this.pendingSviActions.values()) {
+          action.owner_user_id ??= this.profile.user_id;
+        }
+      }
 
       const removedIds = new Set<string>();
       const beforeAccounts = this.cloudAccounts.length;
@@ -569,12 +718,15 @@ class WorkspaceStore {
       if (removedIds.size > 0 || this.cloudAccounts.length !== beforeAccounts || this.files.length !== beforeFiles) {
         this.persistState();
       }
+      this.assignMissingOwners(this.profile.user_id);
     } catch {
-      // Fall back cleanly to initial state if corrupt
+      throw new Error('Failed to restore persisted workspace state.');
     }
   }
 
   ensureUserPooledProvisioned(userId: string): void {
+    if (isPublicDemoMode()) return;
+
     const quotaOverrides: Partial<Record<SimulatedProviderSlug, number>> = {};
     for (const policy of this.providerPolicies) {
       quotaOverrides[policy.provider_id] = policy.default_quota_bytes;
@@ -612,7 +764,7 @@ class WorkspaceStore {
       resource_type: resourceType,
       resource_id: resourceId,
       metadata,
-      user_email: userEmail,
+      user_email: userEmail ?? (actor === 'user' || actor === 'svi' ? this.profile.email : undefined),
       created_at: new Date().toISOString(),
     });
     if (this.auditLog.length > 250) {
@@ -654,7 +806,9 @@ class WorkspaceStore {
   getConnectedAccountsCount(userId?: string): number {
     const uid = userId ?? this.profile.user_id;
     const directActive = this.cloudAccounts.filter(
-      (a) => a.status === 'connected' || a.status === 'warning' || a.status === 'expired',
+      (a) =>
+        a.owner_user_id === uid &&
+        (a.status === 'connected' || a.status === 'warning' || a.status === 'expired'),
     ).length;
     const pooledExternalCount = pooledStore
       .listAccountsForUser(uid)
@@ -669,13 +823,17 @@ class WorkspaceStore {
 
   getEntitlements(userId?: string): EntitlementSummary {
     const targetProfile = this.getProfileById(userId) ?? this.profile;
+    const lifecycleState = this.getSubscriptionLifecycleState(targetProfile.user_id);
+    const gracePeriodEnd = this.getGracePeriodEnd(targetProfile.user_id);
     const plan = this.getActivePlan(targetProfile.user_id);
     const connectedCount = this.getConnectedAccountsCount(targetProfile.user_id);
     const maxAccounts = plan.max_cloud_accounts;
     const limitExceeded = connectedCount > maxAccounts;
     const excessCount = Math.max(0, connectedCount - maxAccounts);
 
-    const nativeUsed = this.nativeFiles.reduce((s, f) => s + f.size_bytes, 0);
+    const nativeUsed = this.nativeFiles
+      .filter((file) => file.owner_user_id === targetProfile.user_id)
+      .reduce((s, f) => s + f.size_bytes, 0);
     if (targetProfile.user_id === this.profile.user_id) {
       this.profile.vault_used_bytes = nativeUsed;
     }
@@ -686,7 +844,7 @@ class WorkspaceStore {
         : plan.vault_quota_bytes;
 
     const effectiveVaultQuota =
-      this.subscriptionLifecycleState === 'expired' || this.subscriptionLifecycleState === 'cancelled'
+      lifecycleState === 'expired' || lifecycleState === 'cancelled'
         ? 0
         : baseQuota;
 
@@ -699,9 +857,11 @@ class WorkspaceStore {
           ? 100
           : 0;
 
-    const latestSub = this.subscriptions.find((s) => s.plan_id === plan.id && s.status === 'active');
+    const latestSub = this.subscriptions.find(
+      (s) => s.user_id === targetProfile.user_id && s.plan_id === plan.id && s.status === 'active',
+    );
 
-    let status: EntitlementSummary['subscription_status'] = this.subscriptionLifecycleState;
+    let status: EntitlementSummary['subscription_status'] = lifecycleState;
     if (plan.id === 'free' && status === 'active') {
       status = 'free';
     }
@@ -728,7 +888,7 @@ class WorkspaceStore {
       subscription_status: status,
       over_vault_quota: overVaultQuota,
       renewal_date: latestSub?.expires_at ?? null,
-      grace_period_ends_at: this.gracePeriodEndsAt,
+      grace_period_ends_at: gracePeriodEnd,
       retention_policy_summary: retentionSummary,
     };
   }
@@ -737,7 +897,9 @@ class WorkspaceStore {
     const uid = userId ?? this.profile.user_id;
     const ent = this.getEntitlements(uid);
     const existingDirect = existingAccountId
-      ? this.cloudAccounts.find((a) => a.id === existingAccountId)
+      ? this.cloudAccounts.find(
+          (a) => a.id === existingAccountId && a.owner_user_id === uid,
+        )
       : undefined;
     const existingPooled = existingAccountId
       ? pooledStore.getAccountForUser(existingAccountId, uid)
@@ -770,8 +932,9 @@ class WorkspaceStore {
     }
   }
 
-  getNativeStorageState(): NativeStorageState {
-    const ent = this.getEntitlements();
+  getNativeStorageState(userId = this.profile.user_id): NativeStorageState {
+    const ent = this.getEntitlements(userId);
+    const userProfile = this.getProfileById(userId) ?? this.profile;
     return {
       total_quota_bytes: ent.vault_quota_bytes,
       used_bytes: ent.vault_used_bytes,
@@ -780,10 +943,18 @@ class WorkspaceStore {
       over_quota: ent.over_vault_quota,
       subscription_status: ent.subscription_status,
       grace_period_ends_at: ent.grace_period_ends_at,
-      folders: [...this.nativeFolders],
-      files: this.nativeFiles.map(({ storage_key: _sk, ...pub }) => ({ ...pub })),
+      folders: this.nativeFolders
+        .filter((folder) => folder.owner_user_id === userId)
+        .map(({ owner_user_id: _owner, ...folder }) => folder),
+      files: this.nativeFiles
+        .filter((file) => file.owner_user_id === userId)
+        .map(({ storage_key: _sk, owner_user_id: _owner, ...pub }) => pub),
       recent_activity: this.auditLog
-        .filter((a) => a.resource_type === 'native_storage' || a.resource_type === 'subscriptions')
+        .filter(
+          (a) =>
+            a.user_email?.toLowerCase() === userProfile.email.toLowerCase() &&
+            (a.resource_type === 'native_storage' || a.resource_type === 'subscriptions'),
+        )
         .slice(0, 12),
     };
   }
@@ -985,9 +1156,9 @@ class WorkspaceStore {
     starter_quota_bytes: number;
   } {
     return {
-      starter_storage_enabled: this.systemSettings.starter_storage_enabled,
-      starter_s3_configured: true,
-      starter_quota_bytes: this.systemSettings.starter_default_quota_bytes,
+      starter_storage_enabled: !isPublicDemoMode() && this.systemSettings.starter_storage_enabled,
+      starter_s3_configured: !isPublicDemoMode(),
+      starter_quota_bytes: isPublicDemoMode() ? 0 : this.systemSettings.starter_default_quota_bytes,
     };
   }
 
@@ -1007,30 +1178,60 @@ class WorkspaceStore {
 
     return {
       mode: 'simulation',
-      demo_notice: this.systemSettings.simulation_banner_text,
+      public_demo_mode: isPublicDemoMode(),
+      demo_notice: isPublicDemoMode()
+        ? 'Public read-only demo. Changes are disabled and are not saved.'
+        : this.systemSettings.simulation_banner_text,
       feature_flags: {
         simulation_mode: true,
-        skyvault_s3_configured: isSkyVaultS3Configured(),
-        starter_storage_enabled: this.systemSettings.starter_storage_enabled,
-        starter_s3_configured: isStarterS3Configured(),
-        starter_quota_bytes: this.systemSettings.starter_default_quota_bytes,
-        gemini_configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+        skyvault_s3_configured: !isPublicDemoMode() && isSkyVaultS3Configured(),
+        starter_storage_enabled: !isPublicDemoMode() && this.systemSettings.starter_storage_enabled,
+        starter_s3_configured: !isPublicDemoMode() && isStarterS3Configured(),
+        starter_quota_bytes: isPublicDemoMode() ? 0 : this.systemSettings.starter_default_quota_bytes,
+        gemini_configured: !isPublicDemoMode() && Boolean(process.env.GEMINI_API_KEY?.trim()),
       },
       profile: { ...targetProfile },
       entitlements: this.getEntitlements(targetProfile.user_id),
       providers: listProviderDefinitions(this.providerPolicies),
       plans: this.plans.map((p) => ({ ...p })),
-      subscriptions: this.subscriptions.map(({ user_id: _u, user_email: _e, ...s }) => ({ ...s })),
-      gateway_availability: getGatewayAvailability(appUrl),
-      cloud_accounts: this.cloudAccounts.map((acc) => ({ ...acc })),
-      native_storage: this.getNativeStorageState(),
+      subscriptions: this.subscriptions
+        .filter((subscription) => subscription.user_id === targetProfile.user_id)
+        .map(({ user_id: _u, user_email: _e, ...s }) => ({ ...s })),
+      gateway_availability: isPublicDemoMode()
+        ? {
+            paystack_configured: false,
+            flutterwave_configured: false,
+            simulation_mode: true,
+            public_app_url: appUrl,
+          }
+        : getGatewayAvailability(appUrl),
+      cloud_accounts: this.cloudAccounts
+        .filter((account) => account.owner_user_id === targetProfile.user_id)
+        .map(({ owner_user_id: _owner, ...account }) => account),
+      native_storage: this.getNativeStorageState(targetProfile.user_id),
       drawers: DRAWERS,
-      files: this.files.map((f) => ({ ...f })),
-      backup_runs: [...this.backupRuns],
-      backup_exclusions: [...this.backupExclusions],
-      recovery_jobs: [...this.recoveryJobs],
-      audit_log: [...this.auditLog],
-      integrations: this.getIntegrations(),
+      files: this.files
+        .filter((file) => file.owner_user_id === targetProfile.user_id)
+        .map(({ owner_user_id: _owner, ...file }) => file),
+      backup_runs: this.backupRuns
+        .filter((run) => run.owner_user_id === targetProfile.user_id)
+        .map(({ owner_user_id: _owner, ...run }) => run),
+      backup_exclusions: this.backupExclusions
+        .filter((exclusion) => exclusion.owner_user_id === targetProfile.user_id)
+        .map(({ owner_user_id: _owner, ...exclusion }) => exclusion),
+      recovery_jobs: this.recoveryJobs
+        .filter((job) => job.owner_user_id === targetProfile.user_id)
+        .map(({ owner_user_id: _owner, ...job }) => job),
+      audit_log: this.auditLog.filter(
+        (entry) => entry.user_email?.toLowerCase() === targetProfile.email.toLowerCase(),
+      ),
+      integrations: isPublicDemoMode()
+        ? this.getIntegrations().map((integration) => ({
+            ...integration,
+            state: 'SIMULATION' as const,
+            detail: 'Disabled in the public read-only demo.',
+          }))
+        : this.getIntegrations(),
     };
   }
 
@@ -1039,22 +1240,35 @@ class WorkspaceStore {
   }
 
   getFiles(includeTrashed = false): VaultFileRecord[] {
-    return this.files.filter((f) => (includeTrashed ? true : !f.is_trashed));
+    return this.files
+      .filter(
+        (file) =>
+          file.owner_user_id === this.profile.user_id && (includeTrashed ? true : !file.is_trashed),
+      )
+      .map(({ owner_user_id: _owner, ...file }) => file);
   }
 
   getCloudAccounts(): CloudAccountRecord[] {
-    return this.cloudAccounts;
+    return this.cloudAccounts
+      .filter((account) => account.owner_user_id === this.profile.user_id)
+      .map(({ owner_user_id: _owner, ...account }) => account);
   }
 
   getBackupState() {
     return {
-      runs: this.backupRuns,
-      exclusions: this.backupExclusions,
+      runs: this.backupRuns
+        .filter((run) => run.owner_user_id === this.profile.user_id)
+        .map(({ owner_user_id: _owner, ...run }) => run),
+      exclusions: this.backupExclusions
+        .filter((exclusion) => exclusion.owner_user_id === this.profile.user_id)
+        .map(({ owner_user_id: _owner, ...exclusion }) => exclusion),
     };
   }
 
   getRecoveryJobs(): RecoveryJobRecord[] {
-    return this.recoveryJobs;
+    return this.recoveryJobs
+      .filter((job) => job.owner_user_id === this.profile.user_id)
+      .map(({ owner_user_id: _owner, ...job }) => job);
   }
 
   private syncActiveAccountRecord(): void {
@@ -1076,6 +1290,14 @@ class WorkspaceStore {
     password: string;
     theme_preference?: ThemePreference;
   }): { profile: ProfileRecord; session_token: string } {
+    if (isPublicDemoMode()) {
+      const err = new Error('Account registration is disabled in the public demo.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 403;
+      throw err;
+    }
+
     const cleanName = input.full_name.trim().replace(/\s+/g, ' ');
     if (cleanName.length < 2 || cleanName.length > 80) {
       throw new Error('Full name must be between 2 and 80 characters.');
@@ -1104,7 +1326,7 @@ class WorkspaceStore {
     const theme: ThemePreference =
       input.theme_preference && ['light', 'dark', 'system'].includes(input.theme_preference)
         ? input.theme_preference
-        : this.profile.theme_preference;
+        : 'system';
 
     const { salt, passwordHash } = hashPassword(password);
     const nowIso = new Date().toISOString();
@@ -1127,10 +1349,8 @@ class WorkspaceStore {
       created_at: nowIso,
       last_active_at: nowIso,
     });
-    this.profile = { ...newProfile };
-
     const sessionToken = crypto.randomBytes(32).toString('hex');
-    this.sessions.set(sessionToken, newProfile.email);
+    this.sessions.set(sha256Hex(sessionToken), newProfile.email);
     this.ensureUserPooledProvisioned(newProfile.user_id);
 
     this.addAudit('user', 'account_created', 'profiles', newProfile.user_id, { plan_id: 'free' }, normalizedEmail);
@@ -1143,6 +1363,13 @@ class WorkspaceStore {
   }): { profile: ProfileRecord; session_token: string } {
     const normalizedEmail = input.email.trim().toLowerCase();
     const record = this.accountsByEmail.get(normalizedEmail);
+    if (isPublicDemoMode() && normalizedEmail !== PUBLIC_DEMO_EMAIL) {
+      const err = new Error('Only the public demo account is available.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 401;
+      throw err;
+    }
     if (!record || typeof input.password !== 'string') {
       const err = new Error('Invalid email or password.');
       (err as Error & { statusCode?: number }).statusCode = 401;
@@ -1161,14 +1388,20 @@ class WorkspaceStore {
       throw err;
     }
 
+    if (isPublicDemoMode()) {
+      return {
+        profile: { ...record.profile, role: 'user' },
+        session_token: PUBLIC_DEMO_SESSION_TOKEN,
+      };
+    }
+
     record.last_active_at = new Date().toISOString();
-    this.profile = { ...record.profile, role: 'user' };
     const sessionToken = crypto.randomBytes(32).toString('hex');
-    this.sessions.set(sessionToken, record.profile.email);
+    this.sessions.set(sha256Hex(sessionToken), record.profile.email);
     this.ensureUserPooledProvisioned(record.profile.user_id);
 
     this.addAudit('user', 'user_signed_in', 'profiles', record.profile.user_id, {}, normalizedEmail);
-    return { profile: { ...this.profile }, session_token: sessionToken };
+    return { profile: { ...record.profile, role: 'user' }, session_token: sessionToken };
   }
 
   syncFirebaseUser(input: {
@@ -1253,17 +1486,21 @@ class WorkspaceStore {
       this.accountsByEmail.set(normalizedEmail, record);
     }
 
-    this.profile = { ...record.profile, role: 'user' };
     const sessionToken = crypto.randomBytes(32).toString('hex');
-    this.sessions.set(sessionToken, record.profile.email);
+    this.sessions.set(sha256Hex(sessionToken), record.profile.email);
     this.ensureUserPooledProvisioned(record.profile.user_id);
 
     this.addAudit('user', auditAction, 'profiles', record.profile.user_id, {}, normalizedEmail);
-    return { profile: { ...this.profile }, session_token: sessionToken };
+    return { profile: { ...record.profile, role: 'user' }, session_token: sessionToken };
   }
 
   verifySession(token: string): ProfileRecord | null {
-    const email = this.sessions.get(token);
+    if (isPublicDemoMode() && token === PUBLIC_DEMO_SESSION_TOKEN) {
+      const demoAccount = this.accountsByEmail.get(PUBLIC_DEMO_EMAIL);
+      return demoAccount ? { ...demoAccount.profile, role: 'user' } : null;
+    }
+
+    const email = this.sessions.get(sha256Hex(token));
     if (!email) return null;
     const record = this.accountsByEmail.get(email.toLowerCase());
     if (!record || record.profile.account_status === 'suspended') return null;
@@ -1271,19 +1508,38 @@ class WorkspaceStore {
   }
 
   logoutSession(token: string): void {
-    this.sessions.delete(token);
+    if (isPublicDemoMode()) return;
+
+    this.sessions.delete(sha256Hex(token));
+    this.persistState();
   }
 
-  deleteUserAccount(userId: string): { deleted: true } {
-    if (this.profile.user_id === userId) {
-      for (const nf of this.nativeFiles) {
-        deleteNativeFileBytes(userId, nf.storage_key);
-      }
-      this.nativeFiles = [];
+  async deleteUserAccount(userId: string): Promise<{ deleted: true }> {
+    for (const nativeFile of this.nativeFiles.filter((file) => file.owner_user_id === userId)) {
+      await deleteNativeFileBytes(userId, nativeFile.storage_key);
     }
 
     tokenVault.deleteUserCredentials(userId);
-    pooledStore.deleteAllUserData(userId);
+    await pooledStore.deleteAllUserData(userId);
+    for (const account of this.cloudAccounts.filter((item) => item.owner_user_id === userId)) {
+      tokenVault.deleteCredentials(account.id);
+    }
+    this.cloudAccounts = this.cloudAccounts.filter((item) => item.owner_user_id !== userId);
+    this.nativeFolders = this.nativeFolders.filter((item) => item.owner_user_id !== userId);
+    this.nativeFiles = this.nativeFiles.filter((item) => item.owner_user_id !== userId);
+    this.files = this.files.filter((item) => item.owner_user_id !== userId);
+    this.backupRuns = this.backupRuns.filter((item) => item.owner_user_id !== userId);
+    this.backupExclusions = this.backupExclusions.filter((item) => item.owner_user_id !== userId);
+    this.recoveryJobs = this.recoveryJobs.filter((item) => item.owner_user_id !== userId);
+    this.subscriptions = this.subscriptions.filter((item) => item.user_id !== userId);
+    this.subscriptionLifecycleByUser.delete(userId);
+    this.gracePeriodByUser.delete(userId);
+    for (const [reference, checkout] of this.pendingCheckouts) {
+      if (checkout.user_id === userId) this.pendingCheckouts.delete(reference);
+    }
+    for (const [actionId, action] of this.pendingSviActions) {
+      if (action.owner_user_id === userId) this.pendingSviActions.delete(actionId);
+    }
 
     let deletedEmail: string | null = null;
     for (const [emailKey, rec] of this.accountsByEmail.entries()) {
@@ -1294,6 +1550,9 @@ class WorkspaceStore {
       }
     }
     if (deletedEmail) {
+      this.auditLog = this.auditLog.filter(
+        (entry) => entry.user_email?.toLowerCase() !== deletedEmail,
+      );
       for (const [token, sEmail] of this.sessions.entries()) {
         if (sEmail.toLowerCase() === deletedEmail) {
           this.sessions.delete(token);
@@ -1318,6 +1577,7 @@ class WorkspaceStore {
     }
 
     this.addAudit('user', 'user_account_deleted', 'profiles', userId, {});
+    this.persistState();
     return { deleted: true };
   }
 
@@ -1532,7 +1792,7 @@ class WorkspaceStore {
       claimed_at: new Date().toISOString(),
     };
     const token = crypto.randomBytes(32).toString('hex');
-    this.adminSessions.set(token, Date.now() + 12 * 60 * 60 * 1000);
+    this.adminSessions.set(sha256Hex(token), Date.now() + 12 * 60 * 60 * 1000);
     this.addAudit('admin', 'admin_account_initialized', 'admin_auth', null, {
       identifier: cleanIdentifier,
     });
@@ -1588,7 +1848,7 @@ class WorkspaceStore {
     }
 
     const token = crypto.randomBytes(32).toString('hex');
-    this.adminSessions.set(token, Date.now() + 12 * 60 * 60 * 1000);
+    this.adminSessions.set(sha256Hex(token), Date.now() + 12 * 60 * 60 * 1000);
     this.addAudit('admin', 'admin_signed_in', 'admin_auth', null, { identifier: cleanIdentifier });
     return { admin_session_token: token };
   }
@@ -1640,7 +1900,7 @@ class WorkspaceStore {
     };
     this.adminSessions.clear();
     const freshToken = crypto.randomBytes(32).toString('hex');
-    this.adminSessions.set(freshToken, Date.now() + 12 * 60 * 60 * 1000);
+    this.adminSessions.set(sha256Hex(freshToken), Date.now() + 12 * 60 * 60 * 1000);
     this.addAudit('admin', 'admin_password_changed', 'admin_auth', null, {});
     return { admin_session_token: freshToken, updated: true };
   }
@@ -1772,17 +2032,19 @@ class WorkspaceStore {
 
   verifyAdminSession(token?: string): boolean {
     if (!token) return false;
-    const expiresAt = this.adminSessions.get(token);
+    const tokenHash = sha256Hex(token);
+    const expiresAt = this.adminSessions.get(tokenHash);
     if (!expiresAt) return false;
     if (Date.now() > expiresAt) {
-      this.adminSessions.delete(token);
+      this.adminSessions.delete(tokenHash);
       return false;
     }
     return true;
   }
 
   logoutAdminSession(token: string): void {
-    this.adminSessions.delete(token);
+    this.adminSessions.delete(sha256Hex(token));
+    this.persistState();
   }
 
   getAdminOverview(adminToken?: string): AdminOverviewPayload {
@@ -1945,6 +2207,7 @@ class WorkspaceStore {
 
     const duplicate = this.cloudAccounts.find(
       (a) =>
+        a.owner_user_id === this.profile.user_id &&
         a.provider === input.provider &&
         a.external_account_id &&
         a.external_account_id === input.external_account_id,
@@ -1966,6 +2229,7 @@ class WorkspaceStore {
 
     const record: CloudAccountRecord = {
       id: accountId,
+      owner_user_id: this.profile.user_id,
       provider: input.provider,
       account_label: input.account_label || def.name,
       account_email: input.account_email,
@@ -1992,7 +2256,9 @@ class WorkspaceStore {
     });
 
     if (duplicate) {
-      const idx = this.cloudAccounts.findIndex((a) => a.id === duplicate.id);
+      const idx = this.cloudAccounts.findIndex(
+        (a) => a.id === duplicate.id && a.owner_user_id === this.profile.user_id,
+      );
       this.cloudAccounts[idx] = record;
     } else {
       this.cloudAccounts.unshift(record);
@@ -2023,11 +2289,13 @@ class WorkspaceStore {
     }>,
   ): void {
     this.files = this.files.filter(
-      (f) => !(f.cloud_account_id === account.id && f.is_live_remote),
+      (f) =>
+        !(f.owner_user_id === this.profile.user_id && f.cloud_account_id === account.id && f.is_live_remote),
     );
 
     const mapped: VaultFileRecord[] = remoteFiles.map((rf) => ({
       id: `live-${account.id}-${sha256Hex(rf.remote_file_id).slice(0, 10)}`,
+      owner_user_id: this.profile.user_id,
       drawer_slug: rf.drawer_slug,
       cloud_account_id: account.id,
       account_label: account.account_label,
@@ -2054,7 +2322,9 @@ class WorkspaceStore {
   }
 
   async syncCloudAccountById(accountId: string): Promise<CloudAccountRecord> {
-    const idx = this.cloudAccounts.findIndex((a) => a.id === accountId);
+    const idx = this.cloudAccounts.findIndex(
+      (a) => a.id === accountId && a.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('Cloud account not found.');
     const acc = this.cloudAccounts[idx];
 
@@ -2094,7 +2364,9 @@ class WorkspaceStore {
   }
 
   async disconnectCloudAccountById(accountId: string, actor: AuditLogRecord['actor'] = 'user'): Promise<CloudAccountRecord> {
-    const idx = this.cloudAccounts.findIndex((a) => a.id === accountId);
+    const idx = this.cloudAccounts.findIndex(
+      (a) => a.id === accountId && a.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('Cloud account not found.');
     const acc = this.cloudAccounts[idx];
     tokenVault.deleteCredentials(acc.id);
@@ -2117,7 +2389,9 @@ class WorkspaceStore {
     account: CloudAccountRecord;
     credentials: StoredProviderCredentials | null;
   } {
-    const account = this.cloudAccounts.find((a) => a.id === accountId);
+    const account = this.cloudAccounts.find(
+      (a) => a.id === accountId && a.owner_user_id === this.profile.user_id,
+    );
     if (!account) throw new Error('Connected cloud account not found.');
     return {
       account,
@@ -2128,7 +2402,9 @@ class WorkspaceStore {
   toggleCloudAccountConnection(provider: CloudProvider, action: 'connect' | 'disconnect'): CloudAccountRecord {
     const def = getProviderDefinition(provider, this.providerPolicies);
     if (!def) throw new Error('Unsupported storage provider.');
-    const idx = this.cloudAccounts.findIndex((a) => a.provider === provider);
+    const idx = this.cloudAccounts.findIndex(
+      (a) => a.provider === provider && a.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('Cloud account not found');
     const acc = this.cloudAccounts[idx];
 
@@ -2176,12 +2452,18 @@ class WorkspaceStore {
     const normalizedParent = parentPath.startsWith('/') ? parentPath : `/${parentPath}`;
     const fullPath = normalizedParent === '/' ? `/${cleanName}` : `${normalizedParent.replace(/\/$/, '')}/${cleanName}`;
 
-    if (this.nativeFolders.some((f) => f.path.toLowerCase() === fullPath.toLowerCase())) {
+    if (
+      this.nativeFolders.some(
+        (f) =>
+          f.owner_user_id === this.profile.user_id && f.path.toLowerCase() === fullPath.toLowerCase(),
+      )
+    ) {
       throw new Error(`Folder "${fullPath}" already exists.`);
     }
 
     const folder: NativeVaultFolderRecord = {
       id: `nf-${crypto.randomBytes(4).toString('hex')}`,
+      owner_user_id: this.profile.user_id,
       path: fullPath,
       name: cleanName,
       parent_path: normalizedParent,
@@ -2192,12 +2474,12 @@ class WorkspaceStore {
     return folder;
   }
 
-  uploadNativeFile(input: {
+  async uploadNativeFile(input: {
     name: string;
     folder_path: string;
     mime_type: string;
     content: Buffer;
-  }): NativeVaultFileRecord {
+  }): Promise<NativeVaultFileRecord> {
     const ent = this.getEntitlements();
     if (ent.subscription_status === 'expired' || ent.subscription_status === 'cancelled') {
       throw new Error(
@@ -2220,10 +2502,11 @@ class WorkspaceStore {
     const folderPath = input.folder_path.startsWith('/') ? input.folder_path : `/${input.folder_path}`;
     const storageKey = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}-${cleanName}`;
 
-    const written = writeNativeFileBytes(this.profile.user_id, storageKey, input.content);
+    const written = await writeNativeFileBytes(this.profile.user_id, storageKey, input.content);
     const now = new Date().toISOString();
     const record: NativeVaultFileRecord & { storage_key: string } = {
       id: `nvf-${crypto.randomBytes(5).toString('hex')}`,
+      owner_user_id: this.profile.user_id,
       name: cleanName,
       folder_path: folderPath,
       mime_type: input.mime_type || 'application/octet-stream',
@@ -2238,7 +2521,9 @@ class WorkspaceStore {
     };
 
     this.nativeFiles.unshift(record);
-    this.profile.vault_used_bytes = this.nativeFiles.reduce((s, f) => s + f.size_bytes, 0);
+    this.profile.vault_used_bytes = this.nativeFiles
+      .filter((file) => file.owner_user_id === this.profile.user_id)
+      .reduce((s, f) => s + f.size_bytes, 0);
     this.syncActiveAccountRecord();
     this.addAudit('user', 'native_file_uploaded', 'native_storage', record.id, {
       name: cleanName,
@@ -2251,10 +2536,12 @@ class WorkspaceStore {
     return publicRecord;
   }
 
-  readNativeFile(fileId: string): { file: NativeVaultFileRecord; buffer: Buffer } {
-    const target = this.nativeFiles.find((f) => f.id === fileId);
+  async readNativeFile(fileId: string): Promise<{ file: NativeVaultFileRecord; buffer: Buffer }> {
+    const target = this.nativeFiles.find(
+      (f) => f.id === fileId && f.owner_user_id === this.profile.user_id,
+    );
     if (!target) throw new Error('Native Sky Vault file not found.');
-    const buffer = readNativeFileBytes(this.profile.user_id, target.storage_key);
+    const buffer = await readNativeFileBytes(this.profile.user_id, target.storage_key);
     if (!buffer) {
       throw new Error('Stored file payload could not be located on the storage volume.');
     }
@@ -2262,12 +2549,17 @@ class WorkspaceStore {
     return { file: publicRecord, buffer };
   }
 
-  deleteNativeFile(fileId: string): { deleted_id: string } {
-    const idx = this.nativeFiles.findIndex((f) => f.id === fileId);
+  async deleteNativeFile(fileId: string): Promise<{ deleted_id: string }> {
+    const idx = this.nativeFiles.findIndex(
+      (f) => f.id === fileId && f.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('Native Sky Vault file not found.');
-    const [removed] = this.nativeFiles.splice(idx, 1);
-    deleteNativeFileBytes(this.profile.user_id, removed.storage_key);
-    this.profile.vault_used_bytes = this.nativeFiles.reduce((s, f) => s + f.size_bytes, 0);
+    const removed = this.nativeFiles[idx];
+    await deleteNativeFileBytes(this.profile.user_id, removed.storage_key);
+    this.nativeFiles.splice(idx, 1);
+    this.profile.vault_used_bytes = this.nativeFiles
+      .filter((file) => file.owner_user_id === this.profile.user_id)
+      .reduce((s, f) => s + f.size_bytes, 0);
     this.syncActiveAccountRecord();
     this.addAudit('user', 'native_file_deleted', 'native_storage', fileId, { name: removed.name });
     return { deleted_id: fileId };
@@ -2327,9 +2619,15 @@ class WorkspaceStore {
     return this.pendingCheckouts.get(reference);
   }
 
-  getSubscriptionByReference(reference: string): SubscriptionRecord | undefined {
+  getSubscriptionByReference(
+    reference: string,
+    userId?: string,
+  ): (SubscriptionRecord & { user_id?: string }) | undefined {
     return this.subscriptions.find(
-      (s) => s.gateway_reference === reference && s.status === 'active',
+      (s) =>
+        (!userId || s.user_id === userId) &&
+        s.gateway_reference === reference &&
+        s.status === 'active',
     );
   }
 
@@ -2389,11 +2687,16 @@ class WorkspaceStore {
         err.statusCode = 403;
         throw err;
       }
-      this.profile = { ...matched.profile };
+      return this.runWithRequestProfile(matched.profile, () =>
+        this.activateVerifiedSubscription({ ...input, intended_user_id: undefined }),
+      );
     }
 
     const alreadyActive = this.subscriptions.find(
-      (s) => s.gateway_reference === input.gateway_reference && s.status === 'active',
+      (s) =>
+        s.user_id === this.profile.user_id &&
+        s.gateway_reference === input.gateway_reference &&
+        s.status === 'active',
     );
     if (alreadyActive) {
       return {
@@ -2407,6 +2710,7 @@ class WorkspaceStore {
     const durationDays = input.billing_cycle === 'annual' ? 365 : 30;
     const currentActivePaid = this.subscriptions.find(
       (s) =>
+        s.user_id === this.profile.user_id &&
         s.plan_id === plan.id &&
         s.status === 'active' &&
         s.expires_at &&
@@ -2441,6 +2745,9 @@ class WorkspaceStore {
 
     const pending = this.pendingCheckouts.get(input.gateway_reference);
     if (pending) {
+      if (pending.user_id !== this.profile.user_id) {
+        throw new Error('Checkout reference belongs to a different account.');
+      }
       this.pendingCheckouts.set(input.gateway_reference, {
         ...pending,
         status: 'completed',
@@ -2516,49 +2823,56 @@ class WorkspaceStore {
     options?: { isAdmin?: boolean },
   ): EntitlementSummary {
     const currentPlan = this.getActivePlan();
+    const latestSubscriptionIndex = this.subscriptions.findIndex(
+      (subscription) => subscription.user_id === this.profile.user_id,
+    );
+    const latestSubscription =
+      latestSubscriptionIndex >= 0 ? this.subscriptions[latestSubscriptionIndex] : undefined;
     if (action === 'enter_grace_period') {
       const graceDays = Math.max(7, currentPlan.grace_period_days || 14);
       this.subscriptionLifecycleState = 'grace_period';
       this.gracePeriodEndsAt = new Date(Date.now() + graceDays * 86400_000).toISOString();
-      if (this.subscriptions[0]) {
-        this.subscriptions[0] = {
-          ...this.subscriptions[0],
+      if (latestSubscription) {
+        this.subscriptions[latestSubscriptionIndex] = {
+          ...latestSubscription,
           status: 'past_due',
           grace_until: this.gracePeriodEndsAt,
         };
       }
-      this.addAudit('system', 'subscription_grace_period', 'subscriptions', this.subscriptions[0]?.id ?? null, {
+      this.addAudit('system', 'subscription_grace_period', 'subscriptions', latestSubscription?.id ?? null, {
         grace_until: this.gracePeriodEndsAt,
       });
     } else if (action === 'expire_subscription') {
       this.subscriptionLifecycleState = 'expired';
       this.gracePeriodEndsAt = null;
-      if (this.subscriptions[0]) {
-        this.subscriptions[0] = { ...this.subscriptions[0], status: 'expired' };
+      if (latestSubscription) {
+        this.subscriptions[latestSubscriptionIndex] = { ...latestSubscription, status: 'expired' };
       }
-      this.addAudit('system', 'subscription_expired', 'subscriptions', this.subscriptions[0]?.id ?? null, {
+      this.addAudit('system', 'subscription_expired', 'subscriptions', latestSubscription?.id ?? null, {
         native_files_preserved: this.nativeFiles.length,
         connected_accounts_preserved: this.cloudAccounts.length,
       });
     } else if (action === 'cancel_subscription') {
       this.subscriptionLifecycleState = 'cancelled';
-      if (this.subscriptions[0]) {
-        this.subscriptions[0] = { ...this.subscriptions[0], status: 'cancelled' };
+      if (latestSubscription) {
+        this.subscriptions[latestSubscriptionIndex] = { ...latestSubscription, status: 'cancelled' };
       }
-      this.addAudit('user', 'subscription_cancelled', 'subscriptions', this.subscriptions[0]?.id ?? null, {});
+      this.addAudit('user', 'subscription_cancelled', 'subscriptions', latestSubscription?.id ?? null, {});
     } else if (action === 'refund_latest') {
       this.subscriptionLifecycleState = 'expired';
-      if (this.subscriptions[0]) {
-        this.subscriptions[0] = {
-          ...this.subscriptions[0],
+      if (latestSubscription) {
+        this.subscriptions[latestSubscriptionIndex] = {
+          ...latestSubscription,
           status: 'refunded',
           verification_note: 'Refunded · Native files preserved under retention policy',
         };
       }
-      this.addAudit('system', 'subscription_refunded', 'subscriptions', this.subscriptions[0]?.id ?? null, {});
+      this.addAudit('system', 'subscription_refunded', 'subscriptions', latestSubscription?.id ?? null, {});
     } else if (action === 'restore_active') {
       if (this.profile.plan_id !== 'free' && !options?.isAdmin) {
-        const latestPaid = this.subscriptions.find((s) => s.plan_id === this.profile.plan_id);
+        const latestPaid = this.subscriptions.find(
+          (s) => s.user_id === this.profile.user_id && s.plan_id === this.profile.plan_id,
+        );
         const unexpired =
           latestPaid &&
           latestPaid.status !== 'refunded' &&
@@ -2575,10 +2889,10 @@ class WorkspaceStore {
       }
       this.subscriptionLifecycleState = this.profile.plan_id === 'free' ? 'free' : 'active';
       this.gracePeriodEndsAt = null;
-      if (this.subscriptions[0]) {
-        this.subscriptions[0] = { ...this.subscriptions[0], status: 'active' };
+      if (latestSubscription) {
+        this.subscriptions[latestSubscriptionIndex] = { ...latestSubscription, status: 'active' };
       }
-      this.addAudit(options?.isAdmin ? 'admin' : 'user', 'subscription_restored', 'subscriptions', this.subscriptions[0]?.id ?? null, {});
+      this.addAudit(options?.isAdmin ? 'admin' : 'user', 'subscription_restored', 'subscriptions', latestSubscription?.id ?? null, {});
     }
 
     this.persistState();
@@ -2754,7 +3068,7 @@ class WorkspaceStore {
   /* ==========================================================================
      FILES, BACKUPS, RECOVERY & SVI ACTIONS
      ========================================================================== */
-  uploadFile(input: {
+  async uploadFile(input: {
     name: string;
     drawer_slug: DrawerSlug;
     provider: FileLocationProvider;
@@ -2762,7 +3076,7 @@ class WorkspaceStore {
     mime_type: string;
     content_base64?: string;
     size_bytes?: number;
-  }): { file: VaultFileRecord; duplicate_skipped: boolean; matched_file?: string } {
+  }): Promise<{ file: VaultFileRecord; duplicate_skipped: boolean; matched_file?: string }> {
     const cleanName = input.name.replace(/[/\\]/g, '_').trim();
     if (!cleanName) throw new Error('File name is required');
 
@@ -2774,15 +3088,21 @@ class WorkspaceStore {
     const plan = this.getActivePlan();
 
     if (input.provider === 'sky_vault') {
-      const nv = this.uploadNativeFile({
+      const nv = await this.uploadNativeFile({
         name: cleanName,
         folder_path: `/${input.drawer_slug}`,
         mime_type: input.mime_type || 'application/octet-stream',
         content: rawBytes,
       });
-      const existingDuplicate = this.files.find((f) => !f.is_trashed && f.sha256_checksum === checksum);
+      const existingDuplicate = this.files.find(
+        (f) =>
+          f.owner_user_id === this.profile.user_id &&
+          !f.is_trashed &&
+          f.sha256_checksum === checksum,
+      );
       const mirrored: VaultFileRecord = {
         id: nv.id,
+        owner_user_id: this.profile.user_id,
         drawer_slug: input.drawer_slug,
         cloud_account_id: null,
         account_label: 'My Sky Vault Storage',
@@ -2810,16 +3130,26 @@ class WorkspaceStore {
     }
 
     const account = input.cloud_account_id
-      ? this.cloudAccounts.find((a) => a.id === input.cloud_account_id)
-      : this.cloudAccounts.find((a) => a.provider === input.provider);
+      ? this.cloudAccounts.find(
+          (a) => a.id === input.cloud_account_id && a.owner_user_id === this.profile.user_id,
+        )
+      : this.cloudAccounts.find(
+          (a) => a.provider === input.provider && a.owner_user_id === this.profile.user_id,
+        );
 
     if (!account) {
       throw new Error(`No connected account found for ${input.provider}. Connect a cloud drive first.`);
     }
 
-    const existingDuplicate = this.files.find((f) => !f.is_trashed && f.sha256_checksum === checksum);
+    const existingDuplicate = this.files.find(
+      (f) =>
+        f.owner_user_id === this.profile.user_id &&
+        !f.is_trashed &&
+        f.sha256_checksum === checksum,
+    );
     const newFile: VaultFileRecord = {
       id: `file-${Date.now()}`,
+      owner_user_id: this.profile.user_id,
       drawer_slug: input.drawer_slug,
       cloud_account_id: account.id,
       account_label: account.account_label,
@@ -2841,7 +3171,9 @@ class WorkspaceStore {
 
     if (existingDuplicate) {
       this.files = this.files.map((f) =>
-        f.sha256_checksum === checksum ? { ...f, replica_count: f.replica_count + 1 } : f,
+        f.owner_user_id === this.profile.user_id && f.sha256_checksum === checksum
+          ? { ...f, replica_count: f.replica_count + 1 }
+          : f,
       );
     }
 
@@ -2864,7 +3196,9 @@ class WorkspaceStore {
   renameFile(fileId: string, newName: string, actor: AuditLogRecord['actor'] = 'user'): VaultFileRecord {
     const clean = newName.replace(/[/\\]/g, '_').trim();
     if (!clean) throw new Error('New file name cannot be empty');
-    const idx = this.files.findIndex((f) => f.id === fileId);
+    const idx = this.files.findIndex(
+      (f) => f.id === fileId && f.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('File not found');
     const current = this.files[idx];
     const parentDir = current.remote_path.slice(0, current.remote_path.lastIndexOf('/') + 1);
@@ -2885,7 +3219,9 @@ class WorkspaceStore {
     targetPath?: string,
     actor: AuditLogRecord['actor'] = 'user',
   ): VaultFileRecord {
-    const idx = this.files.findIndex((f) => f.id === fileId);
+    const idx = this.files.findIndex(
+      (f) => f.id === fileId && f.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('File not found');
     const current = this.files[idx];
     const cleanPath = targetPath?.trim()
@@ -2913,7 +3249,9 @@ class WorkspaceStore {
     confirmOnlyCopy = false,
     actor: AuditLogRecord['actor'] = 'user',
   ): VaultFileRecord {
-    const idx = this.files.findIndex((f) => f.id === fileId);
+    const idx = this.files.findIndex(
+      (f) => f.id === fileId && f.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('File not found');
     const current = this.files[idx];
 
@@ -2936,7 +3274,9 @@ class WorkspaceStore {
   }
 
   permanentlyDeleteFile(fileId: string, confirmOnlyCopy = false): { deleted_id: string } {
-    const idx = this.files.findIndex((f) => f.id === fileId);
+    const idx = this.files.findIndex(
+      (f) => f.id === fileId && f.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('File not found');
     const target = this.files[idx];
     if (!target.is_trashed) {
@@ -2953,11 +3293,14 @@ class WorkspaceStore {
   }
 
   retryFailedBackup(runId: string): BackupRunRecord {
-    const idx = this.backupRuns.findIndex((r) => r.id === runId);
+    const idx = this.backupRuns.findIndex(
+      (r) => r.id === runId && r.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('Backup run not found');
 
     const retried: BackupRunRecord = {
       id: `run-${Date.now()}`,
+      owner_user_id: this.profile.user_id,
       device_name: this.backupRuns[idx].device_name,
       window_label: 'Manual Retry',
       status: 'verified',
@@ -2969,7 +3312,9 @@ class WorkspaceStore {
       completed_at: new Date().toISOString(),
     };
     this.files = this.files.map((f) =>
-      f.backup_status === 'failed' ? { ...f, backup_status: 'verified' } : f,
+      f.owner_user_id === this.profile.user_id && f.backup_status === 'failed'
+        ? { ...f, backup_status: 'verified' }
+        : f,
     );
     this.backupRuns.unshift(retried);
     this.addAudit('user', 'backup_retried', 'backup_runs', retried.id, { original_run_id: runId });
@@ -2983,6 +3328,7 @@ class WorkspaceStore {
     }
     const item: BackupExclusionRecord = {
       id: `excl-${Date.now()}`,
+      owner_user_id: this.profile.user_id,
       folder_path: clean,
       reason: reason.trim() || 'User excluded',
       created_at: new Date().toISOString(),
@@ -2993,7 +3339,9 @@ class WorkspaceStore {
   }
 
   removeBackupExclusion(exclusionId: string): void {
-    const idx = this.backupExclusions.findIndex((e) => e.id === exclusionId);
+    const idx = this.backupExclusions.findIndex(
+      (e) => e.id === exclusionId && e.owner_user_id === this.profile.user_id,
+    );
     if (idx === -1) throw new Error('Exclusion rule not found');
     const [removed] = this.backupExclusions.splice(idx, 1);
     this.addAudit('user', 'backup_exclusion_removed', 'backup_exclusions', exclusionId, {
@@ -3006,7 +3354,12 @@ class WorkspaceStore {
     target_provider: FileLocationProvider | null;
     file_ids: string[];
   }): { job: RecoveryJobRecord; manifest: Array<{ id: string; name: string; sha256_checksum: string; size_bytes: number }> } {
-    const selected = this.files.filter((f) => input.file_ids.includes(f.id) && !f.is_trashed);
+    const selected = this.files.filter(
+      (f) =>
+        f.owner_user_id === this.profile.user_id &&
+        input.file_ids.includes(f.id) &&
+        !f.is_trashed,
+    );
     if (selected.length === 0) {
       throw new Error('Select at least one active file for recovery.');
     }
@@ -3015,6 +3368,7 @@ class WorkspaceStore {
 
     const job: RecoveryJobRecord = {
       id: `rec-${Date.now()}`,
+      owner_user_id: this.profile.user_id,
       target_type: input.target_type,
       target_provider: input.target_provider,
       file_ids: selected.map((f) => f.id),
@@ -3028,7 +3382,9 @@ class WorkspaceStore {
 
     if (input.target_type === 'integrity_check' && allVerified) {
       this.files = this.files.map((f) =>
-        input.file_ids.includes(f.id) && f.backup_status === 'not_backed_up'
+        f.owner_user_id === this.profile.user_id &&
+        input.file_ids.includes(f.id) &&
+        f.backup_status === 'not_backed_up'
           ? { ...f, backup_status: 'verified', replica_count: Math.max(2, f.replica_count) }
           : f,
       );
@@ -3054,8 +3410,13 @@ class WorkspaceStore {
 
   registerPendingSviAction(action: Omit<PendingSviAction, 'action_id'>): PendingSviAction {
     const actionId = `svi-act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const full: PendingSviAction = { action_id: actionId, ...action };
+    const full: PendingSviAction = {
+      ...action,
+      action_id: actionId,
+      owner_user_id: this.profile.user_id,
+    };
     this.pendingSviActions.set(actionId, full);
+    this.persistState();
     return full;
   }
 
@@ -3067,7 +3428,7 @@ class WorkspaceStore {
     open_registration_url?: string;
   }> {
     const pending = this.pendingSviActions.get(actionId);
-    if (!pending) {
+    if (!pending || pending.owner_user_id !== this.profile.user_id) {
       throw new Error('Pending action not found or already processed.');
     }
     if (pending.blocked_reason) {
@@ -3075,6 +3436,7 @@ class WorkspaceStore {
     }
 
     this.pendingSviActions.delete(actionId);
+    this.persistState();
 
     if (pending.action_type === 'rename_file') {
       if (pending.file_id.startsWith('pfile-')) {
@@ -3140,7 +3502,7 @@ class WorkspaceStore {
 
   cancelSviAction(actionId: string): void {
     const pending = this.pendingSviActions.get(actionId);
-    if (pending) {
+    if (pending?.owner_user_id === this.profile.user_id) {
       this.addAudit('user', 'svi_action_cancelled', 'svi_actions', pending.file_id, {
         action_type: pending.action_type,
       });
