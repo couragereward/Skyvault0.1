@@ -4,7 +4,7 @@ services:
   - type: web
     name: skyvault
     env: node
-    buildCommand: npm install --include=dev
+    buildCommand: npm install
     startCommand: npx tsx server.ts
     envVars:
       - key: NODE_ENV
