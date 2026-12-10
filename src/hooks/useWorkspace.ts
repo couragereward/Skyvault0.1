@@ -677,15 +677,10 @@ export function useWorkspace() {
       targetAccountId?: string | null;
     }) => {
       const { fileId, ...body } = payload;
-      return apiJson<{
-        file: PooledFileView;
-        accounts: PooledAccountView[];
-        files: PooledFileView[];
-        summary: PooledStorageSummary;
-      }>(`/api/pooled/files/${encodeURIComponent(fileId)}`, {
-        method: 'PATCH',
+      return apiJson('/api/files/update', {
+        method: 'POST',
         headers: authHeaders(sessionToken),
-        body: JSON.stringify(body),
+        body: JSON.stringify({ ...body, id: fileId, drawer_slug: body.drawerSlug }),
       });
     },
     onSuccess: invalidateAll,
@@ -693,14 +688,10 @@ export function useWorkspace() {
 
   const deletePooledFile = useMutation({
     mutationFn: (fileId: string) =>
-      apiJson<{
-        deleted: boolean;
-        accounts: PooledAccountView[];
-        files: PooledFileView[];
-        summary: PooledStorageSummary;
-      }>(`/api/pooled/files/${encodeURIComponent(fileId)}`, {
-        method: 'DELETE',
+      apiJson('/api/files/delete', {
+        method: 'POST',
         headers: authHeaders(sessionToken),
+        body: JSON.stringify({ id: fileId }),
       }),
     onSuccess: invalidateAll,
   });
@@ -977,20 +968,20 @@ export function useWorkspace() {
       drawer_slug?: DrawerSlug;
       remote_path?: string;
       confirm_only_copy?: boolean;
-    }) =>
-      apiJson(`/api/files/${payload.id}`, {
-        method: 'PATCH',
-        headers: authHeaders(sessionToken),
-        body: JSON.stringify(payload),
-      }),
+    }) => apiJson('/api/files/update', {
+      method: 'POST',
+      headers: authHeaders(sessionToken),
+      body: JSON.stringify(payload),
+    }),
     onSuccess: invalidateAll,
   });
 
   const deleteFilePermanent = useMutation({
     mutationFn: (payload: { id: string; confirm_only_copy: boolean }) =>
-      apiJson(`/api/files/${payload.id}?confirm_only_copy=${payload.confirm_only_copy}`, {
-        method: 'DELETE',
+      apiJson('/api/files/delete', {
+        method: 'POST',
         headers: authHeaders(sessionToken),
+        body: JSON.stringify({ id: payload.id }),
       }),
     onSuccess: invalidateAll,
   });
