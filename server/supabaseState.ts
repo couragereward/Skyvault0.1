@@ -18,7 +18,7 @@ export function initializeSupabaseStatePersistence(): boolean {
 
   const url = process.env.SUPABASE_URL?.trim();
   const secretKey = process.env.SUPABASE_SECRET_KEY?.trim();
-  const configured = Boolean(url || secretKey);
+  const configured = Boolean(url && secretKey);
 
   if (!configured) {
     if (process.env.NODE_ENV === 'production') {
