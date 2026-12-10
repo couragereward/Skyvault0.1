@@ -22,7 +22,12 @@
       ]
     },
     "allowImportingTsExtensions": true,
-    "noEmit": true
+    "noEmit": false,
+    "outDir": ".",
+    "rootDir": ".",
+    "declaration": false,
+    "sourceMap": true
   },
-  "exclude": ["dist", "supabase/functions"]
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["dist", "supabase/functions", "node_modules"]
 }

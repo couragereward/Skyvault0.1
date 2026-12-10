@@ -4,8 +4,8 @@ services:
   - type: web
     name: skyvault
     env: node
-    buildCommand: npm install
-    startCommand: node --import tsx server.ts
+    buildCommand: npm install && npm run compile
+    startCommand: node server.js
     envVars:
       - key: NODE_ENV
         value: production
