@@ -1,18 +1,8 @@
 # Render deployment configuration
 services:
-  # Frontend - Vite React app (static)
+  # Backend - Express API server (handles both API and serves frontend)
   - type: web
-    name: skyvault-frontend
-    env: static
-    buildCommand: npm install && npm run build
-    staticPublishPath: ./dist
-    envVars:
-      - key: NODE_ENV
-        value: production
-
-  # Backend - Express API server
-  - type: web
-    name: skyvault-backend
+    name: skyvault
     env: node
     buildCommand: npm install
     startCommand: node server.js
@@ -27,4 +17,7 @@ services:
         sync: false
       - key: PUBLIC_DEMO_MODE
         value: "false"
+      - key: PORT
+        value: "10000"
     autoDeploy: true
+    healthCheckPath: /api/health
