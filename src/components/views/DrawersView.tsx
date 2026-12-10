@@ -577,7 +577,7 @@ export function DrawersView({
                             type="button"
                             onClick={() =>
                               void handleDownloadWithAuth(
-                                `/api/pooled/files/${encodeURIComponent(file.id)}/download`,
+                                `/api/files/download?id=${encodeURIComponent(file.id)}`,
                                 file.name,
                               )
                             }
