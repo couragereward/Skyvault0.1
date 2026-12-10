@@ -54,8 +54,12 @@ function writeStoredTheme(theme: ThemePreference): void {
   }
 }
 
+// Get the API base URL from environment, defaulting to relative paths
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.replace(/\/+$/, '') || '';
+
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const fullUrl = url.startsWith('/') ? `${API_BASE_URL}${url}` : url;
+  const res = await fetch(fullUrl, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
