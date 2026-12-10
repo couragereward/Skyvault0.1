@@ -32,6 +32,15 @@ import type {
 
 const THEME_STORAGE_KEY = 'skyvault.theme';
 
+// Set VITE_API_BASE_URL to the published Floot backend origin (for example https://your-backend.floot.app).
+// Local development keeps using the local Express API when the variable is empty.
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\\/+$/, '');
+function resolveApiUrl(path: string): string {
+  if (!API_BASE_URL || !path.startsWith('/api/')) return path;
+  return API_BASE_URL + path.replace(/^\\/api/, '/_api');
+}
+
+
 function readStoredTheme(): ThemePreference | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -55,7 +64,7 @@ function writeStoredTheme(theme: ThemePreference): void {
 }
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
   });
@@ -706,110 +715,36 @@ export function useWorkspace() {
       remotePath?: string;
       onProgress?: (percent: number) => void;
     }) => {
-      const headers = authHeaders(sessionToken);
       if (!params.file) {
-        const name = (params.fallbackName ?? '').trim();
-        if (!name) throw new Error('Select a file or provide a filename to upload.');
-        params.onProgress?.(40);
-        const res = await apiJson<{
-          file: PooledFileView;
-          accounts: PooledAccountView[];
-          files: PooledFileView[];
-          summary: PooledStorageSummary;
-        }>('/api/pooled/upload', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            name,
-            drawerSlug: params.drawerSlug,
-            targetAccountId: params.targetAccountId || null,
-            remotePath: params.remotePath,
-            mimeType: 'application/octet-stream',
-          }),
-        });
-        params.onProgress?.(100);
-        await invalidateAll();
-        return res;
+        throw new Error('Select a file to upload. Demo mode does not create empty placeholder files.');
       }
-
       const file = params.file;
-      const initRes = await apiJson<{
-        uploadId: string;
-        chunkSize: number;
-        expiresAt: string;
-      }>('/api/pooled/uploads/init', {
+      if (file.size > 2 * 1024 * 1024) {
+        throw new Error('Demo uploads are limited to 2 MB until real storage is connected.');
+      }
+      params.onProgress?.(10);
+      const buffer = new Uint8Array(await file.arrayBuffer());
+      let binary = '';
+      for (let offset = 0; offset < buffer.length; offset += 0x8000) {
+        binary += String.fromCharCode(...buffer.subarray(offset, offset + 0x8000));
+      }
+      const content_base64 = btoa(binary);
+      params.onProgress?.(55);
+      const result = await apiJson('/api/files/upload', {
         method: 'POST',
-        headers,
+        headers: authHeaders(sessionToken),
         body: JSON.stringify({
-          fileName: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          drawerSlug: params.drawerSlug,
-          targetAccountId: params.targetAccountId || null,
-          remotePath: params.remotePath,
-          totalSize: file.size,
+          name: file.name,
+          drawer_slug: params.drawerSlug,
+          provider: 'google_drive',
+          mime_type: file.type || 'application/octet-stream',
+          content_base64,
+          size_bytes: file.size,
         }),
       });
-
-      const { uploadId, chunkSize } = initRes;
-      const totalParts = Math.max(1, Math.ceil(file.size / chunkSize));
-
-      try {
-        for (let partIndex = 0; partIndex < totalParts; partIndex++) {
-          const start = partIndex * chunkSize;
-          const end = Math.min(file.size, start + chunkSize);
-          const slice = file.slice(start, end);
-
-          let uploaded = false;
-          let lastErr: Error | null = null;
-          for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-              const partRes = await fetch(
-                `/api/pooled/uploads/${encodeURIComponent(uploadId)}/part/${partIndex}`,
-                {
-                  method: 'PUT',
-                  headers: {
-                    ...headers,
-                    'Content-Type': 'application/octet-stream',
-                  },
-                  body: slice,
-                },
-              );
-              if (!partRes.ok) {
-                const errPayload = await partRes.json().catch(() => ({}));
-                throw new Error(errPayload?.error || `Chunk upload failed (${partRes.status})`);
-              }
-              uploaded = true;
-              break;
-            } catch (err) {
-              lastErr = err instanceof Error ? err : new Error('Chunk upload failed');
-              await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
-            }
-          }
-          if (!uploaded) {
-            throw lastErr ?? new Error('Chunk upload failed after retries');
-          }
-          params.onProgress?.(Math.min(95, Math.round(((partIndex + 1) / totalParts) * 95)));
-        }
-
-        const completeRes = await apiJson<{
-          file: PooledFileView;
-          accounts: PooledAccountView[];
-          files: PooledFileView[];
-          summary: PooledStorageSummary;
-        }>(`/api/pooled/uploads/${encodeURIComponent(uploadId)}/complete`, {
-          method: 'POST',
-          headers,
-        });
-        params.onProgress?.(100);
-        await invalidateAll();
-        return completeRes;
-      } catch (err) {
-        await fetch(`/api/pooled/uploads/${encodeURIComponent(uploadId)}`, {
-          method: 'DELETE',
-          headers,
-        }).catch(() => undefined);
-        throw err;
-      }
+      params.onProgress?.(100);
+      await invalidateAll();
+      return result;
     },
     [authHeaders, sessionToken, invalidateAll],
   );
