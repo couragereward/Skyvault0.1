@@ -5,7 +5,7 @@ services:
     name: skyvault
     env: node
     buildCommand: npm install
-    startCommand: node server.js
+    startCommand: npm run start
     envVars:
       - key: NODE_ENV
         value: production
