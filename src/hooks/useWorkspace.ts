@@ -34,12 +34,11 @@ const THEME_STORAGE_KEY = 'skyvault.theme';
 
 // Set VITE_API_BASE_URL to the published Floot backend origin (for example https://your-backend.floot.app).
 // Local development keeps using the local Express API when the variable is empty.
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\\/+$/, '');
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
 function resolveApiUrl(path: string): string {
   if (!API_BASE_URL || !path.startsWith('/api/')) return path;
-  return API_BASE_URL + path.replace(/^\\/api/, '/_api');
+  return API_BASE_URL + path.replace(/^\/api/, '/_api');
 }
-
 
 function readStoredTheme(): ThemePreference | null {
   if (typeof window === 'undefined') return null;
