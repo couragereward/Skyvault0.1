@@ -561,7 +561,7 @@ export function LoginPage({
             </div>
           )}
 
-          {!publicDemoMode && authTab !== 'admin' && userRecoveryStep === 'none' && (
+          {false && !publicDemoMode && authTab !== 'admin' && userRecoveryStep === 'none' && (
             <div className="space-y-3">
               <button
                 type="button"
