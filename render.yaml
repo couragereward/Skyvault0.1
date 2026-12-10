@@ -1,0 +1,30 @@
+# Render deployment configuration
+services:
+  # Frontend - Vite React app (static)
+  - type: web
+    name: skyvault-frontend
+    env: static
+    buildCommand: npm install && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: NODE_ENV
+        value: production
+
+  # Backend - Express API server
+  - type: web
+    name: skyvault-backend
+    env: node
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: PUBLIC_DEMO_MODE
+        value: "false"
+    autoDeploy: true
